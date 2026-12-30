@@ -2106,9 +2106,9 @@ pub fn seeded_shelf(
     let mode = if matches!(shape, Shape::Picks(_)) { None } else { mode(items) };
     glide(key, scroll, window, cx);
     let page = window.current_view();
-    // What the row may show: never more than the window's width. Its own width is last frame's,
-    // which after the window grew left cards out until something redrew the page.
-    let view = f32::from(window.viewport_size().width);
+    // The page's width, not the row's own, which is last frame's: after the window grew or a panel
+    // closed, that left cards out until something redrew the page.
+    let view = super::detail::page_width(window, cx).max(0.);
     let mut head = seeded_heading(title.to_owned(), None, more.as_ref(), seed, cx).px_6();
     // Stations are live streams, one at a time: nothing to play all of.
     let songs: Vec<SongItem> = match (shape, mode) {
@@ -2182,20 +2182,16 @@ pub fn seeded_shelf(
     let w = match units {
         0 => card,
         n if grows => {
-            let room = super::detail::page_width(window, cx) - 2. * PAD;
+            let room = view - 2. * PAD;
             ((room + GAP) / n as f32 - GAP).clamp(card, card * GROW).floor()
         }
         _ => card,
     };
     let slot = w + GAP;
-    // Where the row is and how far it runs; before it is laid out, as wide as the page would be.
-    let content = PAD + PAD + units as f32 * slot;
-    let laid = f32::from(scroll.bounds().size.width);
-    let (left, end) = if laid > 0. {
-        (-f32::from(scroll.offset().x), f32::from(scroll.max_offset().x))
-    } else {
-        (0., (content - (view - super::sidebar::width_in(view))).max(0.))
-    };
+    // How far the row runs past what shows of it, and where in that it is.
+    let content = PAD + units as f32 * slot - GAP + PAD;
+    let end = (content - view).max(0.);
+    let left = (-f32::from(scroll.offset().x)).clamp(0., end);
     let (can_left, can_right) = (left > 4., left < end - 4.);
     // A shelf that fits its width has nothing to page through: no arrows at all (the web hides
     // them, `Shelf.svelte`), and no dimmed pair that only looks broken.
@@ -2226,8 +2222,7 @@ pub fn seeded_shelf(
         let gap = || div().size(px(32.)).flex_none().into_any_element();
         // The thumb is as long as the share of the row on screen, and runs its track as the row
         // runs its length.
-        let shown = if laid > 0. { laid } else { view - super::sidebar::width_in(view) };
-        let thumb = (TRACK * shown / (shown + end)).max(6.);
+        let thumb = (TRACK * view / (view + end)).max(6.);
         let at = (TRACK - thumb) * (left / end).clamp(0., 1.);
         let place = div()
             .relative()

@@ -408,11 +408,11 @@ impl HomePage {
 
     /// Called each frame while a strip is held: near the page's top or bottom edge the page
     /// scrolls, faster the nearer, and the slot follows what passes under the pointer.
-    pub(super) fn edge_scroll(&mut self, window: &mut Window) {
+    pub(super) fn edge_scroll(&mut self, window: &mut Window, cx: &gpui::App) {
         let Some((y, top, at)) = self.edit.as_ref().and_then(|e| e.held) else { return };
         let view = self.list.viewport_bounds();
         let (upper, lower) =
-            (f32::from(view.top()), f32::from(view.bottom()) - super::super::BAR_H);
+            (f32::from(view.top()), f32::from(view.bottom()) - super::super::foot(cx));
         let step = if y < upper + EDGE {
             -MOST_STEP * ((upper + EDGE - y) / EDGE).min(1.)
         } else if y > lower - EDGE {

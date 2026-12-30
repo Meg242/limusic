@@ -324,12 +324,23 @@ impl InnerTube {
             #[serde(skip_serializing_if = "Option::is_none")]
             playlist_id: Option<String>,
             is_audio_only: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            enable_persistent_playlist_panel: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            params: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tuner_setting_value: Option<&'static str>,
         }
+        // Match the radio request from YouTube Music without changing ordinary /next calls.
+        let is_radio = playlist_id.is_some_and(|p| p.starts_with("RD"));
         let body = NextBody {
             context: self.context_for(metadata_client),
             video_id: video_id.map(str::to_owned),
             playlist_id: playlist_id.map(str::to_owned),
             is_audio_only: true,
+            enable_persistent_playlist_panel: is_radio.then_some(true),
+            params: is_radio.then_some("wAEB"),
+            tuner_setting_value: is_radio.then_some("AUTOMIX_SETTING_NORMAL"),
         };
         let value = self.post("next", metadata_client, &body, true).await?;
         let mut next = metadata::parse_next(&value);
@@ -3004,5 +3015,28 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let down = reqwest::get(format!("http://{closed}/")).await.unwrap_err();
         assert!(!player_refused(&Err(Error::Http(down))), "a network failure");
+    }
+
+    #[tokio::test]
+    async fn next_sends_radio_params_only_for_radio_playlists() {
+        let server = MockServer::start(|_: &Seen| (200, "{}".into()));
+        let it = it_against(&server, false);
+        it.next(&web(), None, Some("RDAMPLPL123")).await.unwrap();
+        it.next(&web(), Some("vid1"), None).await.unwrap();
+        let sent = server.requests();
+        assert_eq!(sent.len(), 2);
+
+        let radio: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(radio["playlistId"], "RDAMPLPL123");
+        assert!(radio.get("videoId").is_none());
+        assert_eq!(radio["params"], "wAEB");
+        assert_eq!(radio["enablePersistentPlaylistPanel"], true);
+        assert_eq!(radio["tunerSettingValue"], "AUTOMIX_SETTING_NORMAL");
+
+        let bare: serde_json::Value = serde_json::from_str(&sent[1].body).unwrap();
+        assert_eq!(bare["videoId"], "vid1");
+        assert!(bare.get("params").is_none());
+        assert!(bare.get("enablePersistentPlaylistPanel").is_none());
+        assert!(bare.get("tunerSettingValue").is_none());
     }
 }

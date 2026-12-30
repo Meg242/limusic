@@ -429,7 +429,7 @@ fn playlist_rows(
                 }),
         );
     }
-    let icon = Some(Icon::new(Hi("PlayListIcon")));
+    let icon = Some(Icon::new(Hi("TrackPlaylistIcon")));
     menu.submenu_with_icon(icon, t("player.add_to_playlist"), window, cx, move |sub, _, _| {
         let mut sub = sub.scrollable(true).min_w(px(200.)).max_w(px(320.));
         for p in &targets {

@@ -311,7 +311,7 @@ impl Editor {
             .mx_auto()
             .px_8()
             .pt_10()
-            .pb(px(crate::ui::BAR_H + 32.))
+            .pb(px(crate::ui::foot(cx) + 32.))
             .flex()
             .flex_col()
             .gap_6()
@@ -676,7 +676,7 @@ impl Editor {
                 .gap_4()
                 .px_6()
                 .pt_5()
-                .pb(px(crate::ui::BAR_H + 8.))
+                .pb(px(crate::ui::foot(cx) + 8.))
                 .children(notices)
                 .child(self.preview_pane(cx))
                 .into_any_element()
@@ -693,7 +693,7 @@ impl Editor {
                 .gap_4()
                 .px_6()
                 .pt_5()
-                .pb(px(crate::ui::BAR_H + 8.))
+                .pb(px(crate::ui::foot(cx) + 8.))
                 .children(notices)
                 .children(line.map(|line| {
                     div()
@@ -1757,7 +1757,7 @@ impl Editor {
                     .map(|r| match shown.get(r) {
                         Some(&i) => this.sheet_row(i, section.contains(&i), cx),
                         // Room for the player bar's card under the last row.
-                        None => div().h(px(crate::ui::BAR_H)).into_any_element(),
+                        None => div().h(px(crate::ui::foot(cx))).into_any_element(),
                     })
                     .collect::<Vec<_>>()
             }),

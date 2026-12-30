@@ -224,14 +224,9 @@ the pinned crate.
     5, 6 and 7 and the frame probe still win: an effect they rule out is reshaped (a fade instead
     of travel, its own small view the shell draws) before it is dropped, and its cost goes in the
     lessons. The PR lists what was animated and what was left still on purpose.
-16. **The player bar's card floats over the page** (D72), clear of a right-hand column when
-    there is room (D80). A scrolling page or view leaves
-    `super::BAR_H` under its last row (`.pb(px(super::BAR_H))` on its `list`; a `uniform_list`
-    takes an empty last row instead), and anything floating at the page's foot sits
-    `super::foot(cx)` higher, which is 0 while nothing plays. A panel or column at the window's
-    side runs to its foot, under the card, and pads its content by `bar::under_card(x0, x1, ..)`,
-    which is `BAR_H` only where the card is over it. A new column at the window's right goes in
-    `now::beside` so the card keeps clear of it.
+16. **The fork keeps the player below the page by default.** In the main window use
+    `foot(cx)` for padding inside a page and `window_foot(cx)` for notifications outside it.
+    With Floating player bar on, use `bar::under_card` for side panels (D72, D80).
 17. **State a view draws changes through `update`, never in place behind `read`** (D81). The
     engine is gpui-fast: a view whose inputs did not change is drawn from the last frame, and it
     sees an entity change only through `entity.update(..)` with a notify. A `RefCell` or `Cell`
@@ -725,6 +720,13 @@ The PR says what was written down; "nothing new" is a valid answer only when it 
 - **✕ on the main window goes through `close_main`; the tray, a second launch and an MPRIS Raise
   bring it back through `show_main`** (`ui/mod.rs`). Both keep the `Main` global right, which the
   mini player reads too. The app quits only through `cx.quit()` (`QuitMode::Explicit`, D55).
+- **A page that scrolls is `detail::page_width` wide: the shell ends it where an open side panel starts**
+  (from 1024 px up; under that a panel floats over it). Before, it ran on behind the panels, and with
+  it every row's right end. What the shell draws over a page (Home's way up, a selection
+  bar) goes in its `over_page` box, and a page's `lg` reads `detail::clear_width`, not the window's (2026-12-30).
+- **A scroller inside a scroller keeps the wheel only while it can still move that way.** Stopping
+  every event over it leaves what the outer one scrolled past out of reach (`sidebar::keeps_wheel`,
+  2026-12-30).
 - **A row in a `list`/`uniform_list` page is only as wide as its content** unless it says
   `.w_full()`: the Library header's `justify_between` left New Playlist beside the tabs instead of
   at the right edge.

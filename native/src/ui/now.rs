@@ -31,10 +31,10 @@ use limusic_core::state::AppState;
 use super::nav::{self, Page};
 use super::tracks::{self, Hi};
 use super::widgets::*;
+use super::PANEL_W;
 use super::{
     bar, engine, motion, room, video, CoverLyric, LyricsView, Models, Panels, QueueList, Tab,
 };
-use super::{BAR_H, PANEL_W};
 use crate::i18n::t;
 use crate::model::{Playback, Queue};
 use crate::theme;
@@ -58,10 +58,15 @@ pub(super) const COVER_KEY: &str = "native_cover_lyric";
 /// How long the volume level stays on the cover after the wheel stops.
 pub(super) const LEVEL_HOLD: Duration = Duration::from_secs(1);
 
-/// The stage shows from `md` up; narrower, the tabs take the whole view.
+/// The stage shows from `md` up, beside the sidebar's rail; with less room, as beside the sidebar
+/// opened in a narrow window, the tabs take the whole view.
 fn has_stage(window: &Window) -> bool {
-    window.viewport_size().width >= px(768.)
+    f32::from(window.viewport_size().width) - super::sidebar::width(window) >= 704.
 }
+
+/// The least width the title and its buttons take under a cover smaller than that, as at a large
+/// interface scale: beside the buttons a 120 px cover left the title two letters.
+const WORDS_MIN: f32 = 240.;
 
 /// The tabs column: `md:w-[22rem] xl:w-[26rem]`.
 fn column_w(window: &Window) -> f32 {
@@ -142,7 +147,7 @@ pub(super) fn art_side(window: &Window, p: &Panels) -> f32 {
     }
     let width = view - column - 2. * stage_pad(window);
     // The titlebar, the bar, the stage's `pt-4 pb-6`, and the 40px row with the way out.
-    let height = h - TITLE_H - BAR_H - 16. - 24. - 40.;
+    let height = h - TITLE_H - p.bar_height() - 16. - 24. - 40.;
     width.min(height - 176.).min(704.).max(120.)
 }
 
@@ -161,7 +166,7 @@ pub(super) fn video_w(window: &Window, p: &Panels) -> f32 {
         return room.min((h - 176.) * 0.85 * 16. / 9.).max(160.);
     }
     let width = view - column - 2. * stage_pad(window);
-    let height = h - TITLE_H - BAR_H - 16. - 24. - 40.;
+    let height = h - TITLE_H - p.bar_height() - 16. - 24. - 40.;
     width.min((height - 176.) * 16. / 9.).clamp(160., 1280.)
 }
 
@@ -185,6 +190,7 @@ pub(super) fn view(
     let p = panels.read(cx);
     let (art, tabbed) = parts(p, window);
     let (classic, empty_click) = (p.classic, p.empty_click);
+    let overlay = super::foot(cx);
     let tall = || StyleRefinement::default().h_full().min_w_0();
     let mut kids: Vec<AnyElement> = Vec::new();
     if art {
@@ -200,7 +206,7 @@ pub(super) fn view(
                 .flex_1()
                 .flex()
                 .flex_col()
-                .pb(px(BAR_H))
+                .pb(px(overlay))
                 .child(stage.cached(StyleRefinement::default().flex_1().min_h_0().w_full()))
                 .into_any_element()
         });
@@ -249,7 +255,7 @@ pub(super) fn view(
         let wide = video::videos(cx).read(cx).on_stage(pb.now.as_ref());
         // The player bar's card floats over the view's foot: the room runs under it, the picture
         // and the words stop above it (D72).
-        root.justify_center().pl(px(x)).pr(px(x + under)).pt(px(y)).pb(px(y + BAR_H)).child(
+        root.justify_center().pl(px(x)).pr(px(x + under)).pt(px(y)).pb(px(y + overlay)).child(
             div()
                 .relative()
                 .flex()
@@ -712,16 +718,18 @@ impl Render for NowPlaying {
             },
         )
         .size(px(36.));
+        let words = width.max(WORDS_MIN);
         let info = match (&now, &song) {
-            (Some(n), Some(s)) => Some(self.info(n, s, width, vid.is_some(), window, cx)),
+            (Some(n), Some(s)) => Some(self.info(n, s, words, vid.is_some(), window, cx)),
             _ => None,
         };
         let stage = div()
             .id("np-keep")
-            .w(px(width))
+            .w(px(words))
+            .max_w_full()
             .flex()
             .flex_col()
-            .child(picture)
+            .child(div().flex().flex_none().justify_center().child(picture))
             .map(|d| {
                 let p = self.panels.read(cx);
                 if !p.cover {

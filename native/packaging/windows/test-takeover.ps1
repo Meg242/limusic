@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-  Installs the classic app 1.5.0 as a user has it, then this build, and checks that the new app
+  Installs the classic app 1.6.0-meg.1 as a user has it, then this build, and checks that the new app
   retires the old one (native/src/takeover.rs) without losing anything of the user's.
 
 .DESCRIPTION
   For a throwaway machine (native.yml's windows-takeover job): it writes to the current user's
-  registry, desktop and Start menu. The classic setup is the real one from the 1.5.0 release.
+  registry, desktop and Start menu. The classic setup is the real one from the 1.6.0-meg.1 release.
 
   Usage: native\packaging\windows\test-takeover.ps1 -Setup limusic-native-setup.exe
 #>
@@ -47,8 +47,8 @@ $profileFile = "$env:APPDATA\com.limusic.desktop\takeover-test.txt"
 # The classic app with everything a user may have: launch at login, a profile, a desktop shortcut
 # and a pinned button they renamed.
 $classic = Join-Path $env:RUNNER_TEMP 'limusic-classic-setup.exe'
-Invoke-WebRequest 'https://github.com/SimoHypers/limusic/releases/download/v1.5.0/limusic_1.5.0_x64-setup.exe' -OutFile $classic
-if ((Get-FileHash $classic).Hash -ne 'B44B5A1F55FAF8D73D54AA58D16F8C6D229D5FA361DAEFD0C0B0F3EEF0A02ADE') { throw 'not the 1.5.0 setup' }
+Invoke-WebRequest 'https://github.com/Meg242/limusic/releases/download/v1.6.0-meg.1/limusic_1.6.0-meg.1_x64-setup.exe' -OutFile $classic
+if ((Get-FileHash $classic).Hash -ne 'C335F9CEDA919616BDC16B1F9A82C3F91C73138AE6DB173D89DF939B59E864A8') { throw 'not the 1.6.0-meg.1 setup' }
 Check 'the classic setup ran' ((Run $classic @('/S')) -eq 0)
 if (-not (Test-Path $old)) { throw "the classic app is not at $old" }
 New-Item -ItemType Directory -Force -Path (Split-Path $profileFile), (Split-Path $pin) | Out-Null

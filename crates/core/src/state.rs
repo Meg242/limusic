@@ -1971,8 +1971,7 @@ impl AppState {
             .await;
         self.end_hydration(gen).await; // autoplay may top this queue up from here on
         match hydrated {
-            Ok(mut next) => {
-                self.freshen_radio(&mut next.items);
+            Ok(next) => {
                 let mut q = self.queue.lock().await;
                 if self.generation.load(Ordering::SeqCst) != gen {
                     return; // superseded
@@ -2196,12 +2195,10 @@ impl AppState {
             other => return Err(format!("unknown radio kind: {other}")),
         };
 
-        let (mut items, seed) = self.fetch_radio(video_id.as_deref(), &playlist_id).await?;
+        let (items, seed) = self.fetch_radio(video_id.as_deref(), &playlist_id).await?;
         // The seed song comes back inside the first page (usually first, but the panel decides):
-        // start there so a radio on song X actually opens on X. Only what follows it is reordered,
-        // and a radio with no seed song (artist, album, playlist) is reordered whole.
+        // start there so a radio on song X actually opens on X.
         let seed_at = video_id.as_ref().and_then(|v| items.iter().position(|i| &i.video_id == v));
-        self.freshen_radio(&mut items[seed_at.map_or(0, |i| i + 1)..]);
         let title = name.map(|n| format!("{n} Radio"));
 
         // Radio on the song that's already playing: splice instead of replacing, so the track
@@ -5237,15 +5234,6 @@ impl AppState {
         self.db.get_setting("autoplay").map(|v| v != "false").unwrap_or(true)
     }
 
-    /// Reorder a radio page so the songs you heard lately come last. YouTube ranks a radio the same
-    /// way every time it is asked for the same seed, so every radio on a song, and every autoplay
-    /// after the same playlist, used to open on the same handful of tracks.
-    fn freshen_radio(&self, items: &mut [SongItem]) {
-        const RECENT: i64 = 30 * 24 * 3600;
-        let heard = self.db.last_played(now_secs() - RECENT).into_iter().collect();
-        freshen(items, &heard);
-    }
-
     /// Lift the hold `play_song` put on the autoplay trigger while it hydrated a radio, unless a
     /// newer queue has taken it over in the meantime (its own `play_song` clears it).
     async fn end_hydration(&self, gen: u64) {
@@ -5258,9 +5246,10 @@ impl AppState {
     /// Extend the queue with radio continuation when it's nearly out (autoplay). Returns how many
     /// tracks were appended. Guards: setting on, repeat Off, not a guest, tail near (last two
     /// tracks), generation unchanged across the network call. Continuation matches where the queue
-    /// came from: playlist/album radio (`radio_seed`) or song radio seeded from the last track.
-    /// Dedupes against the entire current queue; caps at `AUTOPLAY_BATCH` per hop. When the radio
-    /// returns nothing new, playback later stops exactly as pre-autoplay (no retry loop).
+    /// came from: playlist/album radio (`radio_seed`, queried without `videoId` just like YouTube
+    /// Music's `automixPreviewVideoRenderer`) or song radio seeded from the last track. Dedupes
+    /// against the entire current queue; caps at `AUTOPLAY_BATCH` per hop and keeps YouTube's
+    /// native recommendation order.
     async fn extend_queue_radio(self: &std::sync::Arc<Self>, gen: u64) -> usize {
         const AUTOPLAY_BATCH: usize = 20;
         if !self.autoplay_enabled() || self.lt.is_guest().await {
@@ -5291,10 +5280,13 @@ impl AppState {
             (last.video_id.clone(), seed)
         };
         let Some(client) = self.clients.get(innertube::METADATA_CLIENT) else { return 0 };
+        // Playlist/album automix (`RDAMPL…`) omits `videoId`, matching YouTube Music's own
+        // `automixPreviewVideoRenderer` watchPlaylistEndpoint and `start_radio("playlist", …)`.
+        let seed_video = (!seed.starts_with("RDAMPL")).then_some(last_video.as_str());
         // Snapshot → network → re-lock, same discipline as `prime_lookahead`; the generation check
         // between them is what makes it safe, and `absorb_radio` dedupes against the queue as it
         // is after the fetch, so whatever grew it meanwhile can't come back as a duplicate.
-        let fresh = match self.it.next(client, Some(&last_video), Some(&seed)).await {
+        let fresh = match self.it.next(client, seed_video, Some(&seed)).await {
             Ok(next) => next.items,
             Err(e) => {
                 tracing::warn!(error = %e, "autoplay radio fetch failed");
@@ -5305,15 +5297,13 @@ impl AppState {
         if added > 0 {
             return added;
         }
-        // A radio window can come back entirely blocked. Re-requesting the same seed from the same
-        // anchor returns the same page, so escalate the way `start_radio` does: a song radio on the
-        // last track, which `fetch_radio` bounces through `automixPreviewVideoRenderer` into a
-        // different mix. Once, only when the user actually blocks anyone, so an install that has
-        // blocked nobody keeps today's exact behavior.
+        // If the playlist radio yielded nothing new (e.g. every track was already in the queue or
+        // blocked), fall back once to a song radio on the last track (`fetch_radio` also escalates
+        // through `automixPreviewVideoRenderer` when needed).
         if self.generation.load(Ordering::SeqCst) != gen {
             return 0; // user moved on; a second fetch would be thrown away too
         }
-        if crate::blocked::list(&self.db).is_empty() {
+        if crate::local::is_local_song(&last_video) {
             return 0;
         }
         let song_seed = format!("RDAMVM{last_video}");
@@ -5355,8 +5345,6 @@ impl AppState {
         };
         let failed = page.is_none();
         let mut fresh = page.map(|p| p.items).unwrap_or_default();
-        // Before the cap `interleave_suggestions` applies: songs you haven't heard lately first.
-        self.freshen_radio(&mut fresh);
         // Joined a room while we fetched: the queue is the host's now.
         let guest = self.lt.is_guest().await;
         let added = {
@@ -5413,7 +5401,7 @@ impl AppState {
     /// the network right before it.
     async fn absorb_radio(
         self: &std::sync::Arc<Self>,
-        mut fresh: Vec<SongItem>,
+        fresh: Vec<SongItem>,
         gen: u64,
         seed: &str,
         cap: usize,
@@ -5426,11 +5414,9 @@ impl AppState {
         if !self.autoplay_enabled() {
             return 0;
         }
-        // Before the cap: the batch that lands is the songs you haven't heard, when there are any.
-        self.freshen_radio(&mut fresh);
         let (added, trimmed) = {
             let mut q = self.queue.lock().await;
-            // Again under the lock: a clear may have landed while `freshen_radio` ran.
+            // Again under the lock: a clear may have landed while we waited for the queue.
             if self.generation.load(Ordering::SeqCst) != gen {
                 return 0;
             }
@@ -7724,13 +7710,6 @@ fn trim_played(items: &mut Vec<innertube::SongItem>, current: usize, keep: usize
     drop
 }
 
-/// [`AppState::freshen_radio`]'s order: songs not in `heard` keep YouTube's order and go first,
-/// then the heard ones, least recently heard first, so a page heard end to end still rotates.
-fn freshen(items: &mut [SongItem], heard: &std::collections::HashMap<String, i64>) {
-    // Stable, and `None` sorts before any `Some`.
-    items.sort_by_key(|i| heard.get(&i.video_id).copied());
-}
-
 /// Append radio-continuation tracks to the queue: dedupe against `existing` (the whole current
 /// queue + everything appended this hop), cap at `cap`, and mark each as `autoplay` so the UI can
 /// show where the chosen queue ends and autoplay begins. Returns how many were appended.
@@ -8511,7 +8490,7 @@ mod tests {
     use super::{
         adopt_details, adopt_playlist_twins, adopt_twin, append_page, backfill_metadata,
         cache_horizon, decide_transport, drop_duplicates, drop_manual_copies, enqueue_at,
-        format_duration, freshen, get_url, guest_insert_index, guest_row, history_threshold,
+        format_duration, get_url, guest_insert_index, guest_row, history_threshold,
         interleave_suggestions, is_mix, karaoke_prepare_request, link_status, loading_current,
         loudness_gain, merge_radio, next_index, parse_duration_ms, persist_fingerprint,
         playlist_context, prefer_version, prev_track_title, put_url, queue_fingerprint,
@@ -10280,7 +10259,7 @@ mod tests {
     }
 
     #[test]
-    fn autoplay_merge_dedupes_and_caps() {
+    fn autoplay_merge_preserves_youtube_order_dedupes_and_caps() {
         let mut items = vec![song("a", None), song("b", None)];
         let existing: std::collections::HashSet<String> =
             items.iter().map(|i| i.video_id.clone()).collect();
@@ -10301,16 +10280,6 @@ mod tests {
         assert!(!items[0].autoplay && !items[1].autoplay);
         // Nothing new in the radio result → 0, queue untouched (playback then stops as before).
         assert_eq!(merge_radio(&mut items.clone(), vec![song("a", None)], existing, 20), 0);
-    }
-
-    #[test]
-    fn radio_puts_unheard_songs_first() {
-        let mut items: Vec<_> = ["a", "b", "c", "d", "e"].map(|id| song(id, None)).into();
-        let heard = [("a".to_owned(), 300), ("c".to_owned(), 100)].into();
-        freshen(&mut items, &heard);
-        let ids: Vec<_> = items.iter().map(|i| i.video_id.as_str()).collect();
-        // Unheard keep YouTube's order; heard follow, the one heard longest ago first.
-        assert_eq!(ids, ["b", "d", "e", "c", "a"]);
     }
 
     #[test]

@@ -140,10 +140,10 @@ plays and stays stable (2026-12-22); reports from both are still the most useful
       checked on Windows)
 - [ ] Reorder and drag by pen or finger: the queue, a track onto a playlist, the colour square,
       the lyric editor's grips (GPUI's `on_drag` is mouse-only, D94; to build, D107)
-- [x] Zoom and scale, drawn by GPUI's own scale so it stays sharp: 50 to 300%, a step counting only
-      where the window's floor fits the screen (a smaller screen draws the largest that fits, the
-      chosen size coming back on a bigger one), Ctrl and the wheel, a touchpad's pinch, a bubble
-      with the size and its buttons, the mini player growing with it (e560c991, D103)
+- [x] Windows fork: scales past the window's floor, up to where a full-screen window keeps 680 by
+      400 px (200% on a 1080p laptop at 125%), including Ctrl+wheel and pinch.
+- [x] Windows fork: open the sidebar in a window from 760 px up, for large scales (D73's override).
+- [x] Windows fork: hide the title search by default, keeping Search, Ctrl+K and layout customization.
 - [x] Drag and drop import: a Spotify export zip, one of its JSON files or a CSV, dropped anywhere
       on the window (7ba7dfec)
 - [x] Open link: a pasted link in the titlebar's field or the Ctrl+K palette, and the copied one
@@ -372,6 +372,8 @@ plays and stays stable (2026-12-22); reports from both are still the most useful
 ## Player
 
 ### Player bar
+
+- [x] Windows fork: fixed full-width footer by default, optional floating bar under Appearance.
 
 - [x] Transport, seek, volume (wheel too), heart, shuffle with the dynamic mark, repeat (48f11b1f,
       eaea889f)

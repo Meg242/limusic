@@ -4,11 +4,10 @@
 //! vendored `Window::set_zoom`, D103), so text, icons, covers and video are drawn at the screen's
 //! own resolution at every size, and every page lays out again in its own pixels, sharp.
 //!
-//! Better than the web's: a size only counts when the window's floor (#703), grown by it, still
-//! fits the screen, so no size can break the layout; the steps go past the web's 175% on a screen
-//! that has the room (a 4K screen left at 100%, #243); a smaller screen draws the largest size that
-//! fits and gives the chosen one back on a bigger screen; the wheel with Ctrl and a touchpad's pinch
-//! zoom too; and a bubble shows the size as it changes, with its buttons, wherever it was changed.
+//! A size counts only while a window filling the screen keeps [`ROOM`] of its own pixels: past that
+//! a side panel holds a song or two and little else fits. That is looser than the window's floor,
+//! which stopped a laptop at 125%. A smaller screen draws the largest size that counts there, and
+//! the chosen one comes back on a bigger one.
 
 use std::time::{Duration, Instant};
 
@@ -25,8 +24,11 @@ use crate::i18n::t;
 /// room. Keys, the wheel, the pinch, the bubble and Settings all walk this list.
 pub const LEVELS: [f32; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3.];
 pub(super) const KEY: &str = "native_zoom";
-/// The main window's floor in its own pixels (#703); on screen it grows with the zoom.
+/// The base minimum for the main window. High zoom does not enlarge the OS minimum.
 pub const FLOOR: Size<Pixels> = Size { width: px(640.), height: px(620.) };
+/// The least of the window's own pixels a size leaves on the screen: 200% on a 1536 by 864 laptop
+/// (1080p at 125%), 250% on a 1920 by 1080 monitor.
+const ROOM: Size<Pixels> = Size { width: px(680.), height: px(400.) };
 /// How long the bubble stays after the last change, while the pointer is not on it.
 const HOLD: Duration = Duration::from_millis(1600);
 /// GPUI reports a wheel notch as three lines; a touchpad's pixels make a step every this many.
@@ -37,7 +39,7 @@ const PINCH_STEP: f32 = 0.15;
 
 #[derive(Default)]
 pub struct Zoom {
-    /// The size picked; a screen too small for it draws a smaller one ([`effective`]).
+    /// The scale the listener picked; a screen too small for it draws a smaller one ([`effective`]).
     chosen: f32,
     /// When the keys, the wheel or a pinch last changed it, for the bubble.
     poked: Option<Instant>,
@@ -71,27 +73,37 @@ fn nearest(v: f32) -> usize {
         .unwrap_or(5)
 }
 
-/// Whether the window's floor at `level` fits in `room` (the screen less its panels). Every size
-/// up to 100% counts: the app's floor is the floor whatever the screen.
-fn fits(level: f32, room: Option<Size<Pixels>>) -> bool {
+/// Whether `level` leaves [`ROOM`] on `screen` (less its panels). Every size up to 100% does.
+fn fits(level: f32, screen: Option<Size<Pixels>>) -> bool {
     level <= 1.
-        || room.is_none_or(|r| FLOOR.width * level <= r.width && FLOOR.height * level <= r.height)
+        || screen.is_none_or(|s| ROOM.width * level <= s.width && ROOM.height * level <= s.height)
+}
+
+/// Whether the size after `level` is one `screen` has no room for. Not past the last of [`LEVELS`]:
+/// a bigger screen has nothing larger to give.
+fn held(level: f32, screen: Option<Size<Pixels>>) -> bool {
+    LEVELS.get(nearest(level) + 1).is_some_and(|&l| !fits(l, screen))
 }
 
 /// The size drawn: the one chosen, or the largest under it that fits the screen.
-fn effective(chosen: f32, room: Option<Size<Pixels>>) -> f32 {
-    LEVELS.iter().rev().copied().find(|&l| l <= chosen && fits(l, room)).unwrap_or(chosen)
+fn effective(chosen: f32, screen: Option<Size<Pixels>>) -> f32 {
+    LEVELS.iter().rev().copied().find(|&l| l <= chosen && fits(l, screen)).unwrap_or(chosen)
 }
 
 /// The screen `window` is on, less its panels.
-fn room(window: &Window, cx: &App) -> Option<Size<Pixels>> {
+fn screen(window: &Window, cx: &App) -> Option<Size<Pixels>> {
     window.display(cx).map(|d| d.visible_bounds().size)
 }
 
 /// Whether the next size up fits the screen `window` is on.
 pub fn can_grow(window: &Window, cx: &App) -> bool {
-    let now = nearest(effective(chosen(cx), room(window, cx)));
-    LEVELS.get(now + 1).is_some_and(|&l| fits(l, room(window, cx)))
+    let next = nearest(drawn(window, cx)) + 1;
+    LEVELS.get(next).is_some_and(|&l| fits(l, screen(window, cx)))
+}
+
+/// Whether it is the screen that stops the next size up ([`held`]).
+pub fn held_by_screen(window: &Window, cx: &App) -> bool {
+    held(drawn(window, cx), screen(window, cx))
 }
 
 /// Whether the zoom is at its smallest.
@@ -101,7 +113,7 @@ pub fn at_smallest(window: &Window, cx: &App) -> bool {
 
 /// The size `window` is drawn at.
 pub fn drawn(window: &Window, cx: &App) -> f32 {
-    effective(chosen(cx), room(window, cx))
+    effective(chosen(cx), screen(window, cx))
 }
 
 /// The main window's first size: the web's 1200 by 800, grown by the zoom, inside the screen.
@@ -109,7 +121,7 @@ pub fn first_size(cx: &App) -> Size<Pixels> {
     let room = cx.primary_display().map(|d| d.visible_bounds().size);
     let z = effective(chosen(cx), room);
     let want = size(px(1200.) * z, px(800.) * z);
-    room.map_or(want, |r| want.min(&r).max(&FLOOR.map(|d| d * z)))
+    room.map_or(want, |r| want.min(&r))
 }
 
 /// Draw `window` at the size the screen it is on allows. The mini player keeps its card's size,
@@ -132,8 +144,8 @@ pub fn set(level: f32, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |window, cx| set_now(level, window, cx));
 }
 
-/// Watching the window's size: moved to another screen, it draws at the largest size that screen
-/// fits, up to the one chosen. Deferred for the same reason as [`set`].
+/// The window moved or changed size: on another screen it draws at the largest size that one fits,
+/// up to the one chosen. Deferred for the same reason as [`set`].
 pub fn follow_screen(window: &mut Window, cx: &mut App) {
     window.defer(cx, apply);
 }
@@ -149,8 +161,7 @@ fn set_now(level: f32, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// One size up (`by` 1) or down (-1) from the one drawn, and the bubble says so. A step past what
-/// the screen fits stays put and the bubble says why.
+/// One scale step, with feedback in the zoom bubble.
 pub fn step(by: i32, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |window, cx| {
         let limit = change_now(by, window, cx);
@@ -165,11 +176,11 @@ pub fn change(by: i32, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// Whether the step hit the largest size the screen fits.
+/// Whether the screen has no room for the step.
 fn change_now(by: i32, window: &mut Window, cx: &mut App) -> bool {
     let now = nearest(drawn(window, cx));
     let to = (now as i32 + by).clamp(0, LEVELS.len() as i32 - 1) as usize;
-    let limit = by > 0 && (to == now || !fits(LEVELS[to], room(window, cx)));
+    let limit = by > 0 && held_by_screen(window, cx);
     if to != now && !limit {
         set_now(LEVELS[to], window, cx);
     }
@@ -378,8 +389,6 @@ impl Render for Bubble {
                                 .h(px(32.))
                                 .px_3()
                                 .flex_none()
-                                // The choice, not what this screen draws: a 150% held back to
-                                // 100% here would still come back on a bigger one.
                                 .disabled(chosen(cx) == 1.)
                                 .when(chosen(cx) == 1., |b| b.cursor_default())
                                 .on_click(|_, window, cx| reset(window, cx)),
@@ -404,17 +413,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_size_counts_only_where_the_floor_fits() {
-        let laptop = Some(size(px(1366.), px(738.)));
-        // 620 x 1.25 = 775: taller than the laptop's room.
-        assert!(fits(1.1, laptop) && !fits(1.25, laptop));
-        assert_eq!(effective(1.5, laptop), 1.1);
-        // Under 100% always fits, and a size that fits is kept.
-        assert_eq!(effective(0.8, laptop), 0.8);
-        let uhd = Some(size(px(3840.), px(2100.)));
-        assert_eq!(effective(3., uhd), 3.);
-        // No screen known: the choice stands.
-        assert_eq!(effective(2., None), 2.);
+    fn a_size_counts_only_where_the_window_stays_usable() {
+        let largest = |w, h| effective(3., Some(size(px(w), px(h))));
+        // 1080p at 125% with and without its taskbar, 1080p at 100%, and a small laptop.
+        assert_eq!((largest(1536., 864.), largest(1536., 816.)), (2., 2.));
+        assert_eq!((largest(1920., 1080.), largest(1920., 1032.)), (2.5, 2.5));
+        assert_eq!(largest(1366., 728.), 1.75);
+        assert_eq!(largest(3840., 2100.), 3.);
+        // A size that fits is kept, one up to 100% always is, and so is any with no screen known.
+        let small = Some(size(px(800.), px(600.)));
+        assert_eq!((effective(1.1, small), effective(1.5, small)), (1.1, 1.1));
+        assert_eq!((effective(1., small), effective(3., None)), (1., 3.));
+    }
+
+    #[test]
+    fn only_a_size_the_screen_has_no_room_for_blames_the_screen() {
+        let (laptop, large) = (Some(size(px(1536.), px(816.))), Some(size(px(3840.), px(2100.))));
+        assert!(!held(1.75, laptop) && held(2., laptop));
+        // 300% is the last there is: no bigger screen would give more.
+        assert!(!held(2.5, large) && !held(3., large) && !held(3., None));
     }
 
     #[test]

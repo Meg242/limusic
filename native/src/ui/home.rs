@@ -199,6 +199,39 @@ pub(super) const ARRIVE: Duration = Duration::from_millis(320);
 pub(super) const RISE: f32 = 12.;
 pub(super) const STAGGER: f32 = 0.045;
 
+/// The page's side margin (`px_6`), and the gaps and fixed parts of the header's row.
+const PAD: f32 = 24.;
+const HEAD_GAP: f32 = 24.;
+const TOOL_GAP: f32 = 8.;
+const TOOLS_W: f32 = 36. + TOOL_GAP + 36.;
+const AVATAR_W: f32 = 48. + 16.;
+/// The least of the greeting that still reads: under it, the search field leaves its row.
+const GREETING_MIN: f32 = 200.;
+/// The header's search field and its typeahead, beside the greeting.
+const FIELD_W: f32 = 320.;
+const SUGGEST_W: f32 = 416.;
+
+/// How the header is laid out on a page `page_width` wide.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct HeaderFit {
+    /// The search field sits on a row of its own, under the greeting.
+    stacked: bool,
+    field: f32,
+    suggest: f32,
+}
+
+/// The greeting gives way first; once it is down to `GREETING_MIN`, the field takes a row of its
+/// own, as wide as the page's content, and its typeahead with it.
+fn header_fit(page: f32, avatar: bool) -> HeaderFit {
+    let inner = (page - 2. * PAD).max(0.);
+    let face = if avatar { AVATAR_W } else { 0. };
+    if inner < face + GREETING_MIN + HEAD_GAP + TOOLS_W + TOOL_GAP + FIELD_W {
+        HeaderFit { stacked: true, field: inner, suggest: inner }
+    } else {
+        HeaderFit { stacked: false, field: FIELD_W, suggest: SUGGEST_W }
+    }
+}
+
 impl HomePage {
     pub(super) fn new(
         state: Arc<AppState>,
@@ -894,6 +927,8 @@ impl HomePage {
     /// beside back and forward (D65).
     fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
+        let page = super::detail::page_width(window, cx).max(0.);
+        let fit = header_fit(page, self.avatar.is_some());
         let avatar = self.avatar.clone().map(|url| {
             img(super::covers::net(url))
                 .size_12()
@@ -902,15 +937,23 @@ impl HomePage {
                 .shadow_md()
                 .into_any_element()
         });
-        div()
+        // The panel is wider than the field and hangs off its right edge: its rows carry artwork and
+        // two lines, which 320px can't hold (`HomeHero.svelte`). On a row of its own the field is
+        // as wide as the page allows, and so is the panel.
+        let field = suggest::keys(div().id("home-search").relative().w(px(fit.field)), cx)
+            .children(suggest::panel(&self.typeahead, fit.suggest, true, cx))
+            .child(
+                Input::new(&self.input)
+                    .rounded(theme::radius_4xl())
+                    .prefix(icon("Search01Icon").size_4().text_color(muted)),
+            );
+        let (beside, under) = if fit.stacked { (None, Some(field)) } else { (Some(field), None) };
+        let row = div()
             .w_full()
             .flex()
             .items_center()
             .justify_between()
-            .gap_6()
-            .px_6()
-            .pt_10()
-            .pb_4()
+            .gap(px(HEAD_GAP))
             .child(
                 div().flex().min_w_0().items_center().gap_4().children(avatar).child(
                     div()
@@ -928,21 +971,21 @@ impl HomePage {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_2()
+                    .gap(px(TOOL_GAP))
                     .child(super::bell::button_with_card(window, cx))
                     .child(self.edit_button(cx))
-                    .child(
-                        // The panel is wider than the field and hangs off its right edge: its rows
-                        // carry artwork and two lines, which 320px can't hold (`HomeHero.svelte`).
-                        suggest::keys(div().id("home-search").relative().w(px(320.)), cx)
-                            .children(suggest::panel(&self.typeahead, 416., true, cx))
-                            .child(
-                                Input::new(&self.input)
-                                    .rounded(theme::radius_4xl())
-                                    .prefix(icon("Search01Icon").size_4().text_color(muted)),
-                            ),
-                    ),
-            )
+                    .children(beside),
+            );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px(px(PAD))
+            .pt_10()
+            .pb_4()
+            .child(row)
+            .children(under)
     }
 
     /// The mood chips, tinted at rest and the primary when on (`chipClass`), or their skeletons
@@ -1378,9 +1421,9 @@ impl Host for HomePage {
 impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Hover copies follow their rows as the list scrolls (D85).
-        super::hover::follow_list(&self.list);
+        // Reading the offset below also keeps the hover layer aligned.
         // A strip held at the page's edge scrolls it.
-        self.edge_scroll(window);
+        self.edge_scroll(window, cx);
         let off = -self.list.scroll_px_offset_for_scrollbar().y;
         // Past the first 400px: the way back up shows (drawn by the shell, above the hovers).
         let far = off > px(400.);
@@ -1398,7 +1441,7 @@ impl Render for HomePage {
         // Room under the last row for the player bar's card, which floats over the page (D72).
         list(self.list.clone(), cx.processor(|this, ix, window, cx| this.row(ix, window, cx)))
             .size_full()
-            .pb(px(super::BAR_H))
+            .pb(px(super::foot(cx)))
     }
 }
 
@@ -1913,6 +1956,67 @@ mod tests {
             shapes(&feed),
             [Grid, Cards, Large, Cards, Lead, Banner, Tiles, Banner, Cards, Cards]
         );
+    }
+
+    /// Window, sidebar and side panels: the header they leave room for, and its inner width.
+    fn fit(w: f32, side: f32, panels: u8, avatar: bool) -> (f32, HeaderFit) {
+        let page = super::super::detail::page_width_in(w, side, panels);
+        (page - 2. * PAD, header_fit(page, avatar))
+    }
+
+    #[test]
+    fn the_header_keeps_its_controls_left_of_an_open_panel() {
+        // Under 1024 px a panel floats over the page and takes nothing from it.
+        let windows = [
+            (640., 64., 0, 528.),
+            (640., 64., 1, 528.),
+            (1023., 64., 1, 911.),
+            (1024., 240., 0, 736.),
+            (1024., 240., 1, 416.),
+            (1025., 240., 1, 417.),
+            (1024., 64., 1, 592.),
+            (1536., 240., 1, 928.),
+            (1536., 240., 2, 608.),
+        ];
+        for (w, side, panels, inner) in windows {
+            for avatar in [false, true] {
+                let at = format!("{w} px, sidebar {side}, {panels} open, avatar {avatar}");
+                let (room, f) = fit(w, side, panels, avatar);
+                assert_eq!(room, inner, "{at}");
+                // What each row needs with the greeting cut to nothing.
+                let face = if avatar { AVATAR_W } else { 0. };
+                let tools = face + HEAD_GAP + TOOLS_W;
+                let row = if f.stacked { tools } else { tools + TOOL_GAP + f.field };
+                assert!(row <= inner, "{at}: the row takes {row} of {inner}");
+                assert!(f.field <= inner, "{at}: the field takes {} of {inner}", f.field);
+                // Both hang off the same right edge, so this is the typeahead's left one too.
+                assert!(f.suggest <= inner, "{at}: suggestions take {} of {inner}", f.suggest);
+            }
+        }
+    }
+
+    #[test]
+    fn the_search_field_leaves_the_greetings_row_only_when_it_runs_out() {
+        let beside = HeaderFit { stacked: false, field: FIELD_W, suggest: SUGGEST_W };
+        let under = |w| HeaderFit { stacked: true, field: w, suggest: w };
+        for avatar in [false, true] {
+            // As it was wherever it fits, on either side of the width the panels change at.
+            assert_eq!(fit(1023., 64., 1, avatar).1, beside);
+            assert_eq!(fit(1024., 240., 0, avatar).1, beside);
+            // A pixel of window is a pixel of field, never a jump between the two.
+            assert_eq!(fit(1024., 240., 1, avatar).1, under(416.));
+            assert_eq!(fit(1025., 240., 1, avatar).1, under(417.));
+            // Folding the sidebar gives its width to the field.
+            assert_eq!(fit(1024., 64., 1, avatar).1, under(592.));
+            // Both panels at once leave less than the buttons need; the field still fits.
+            assert_eq!(fit(1024., 240., 2, avatar).1, under(96.));
+            // No page at all is no width, never a negative one.
+            assert_eq!(header_fit(0., avatar), under(0.));
+            assert_eq!(header_fit(-80., avatar), under(0.));
+        }
+        // The exact widths it happens at.
+        assert!(header_fit(679., false).stacked && !header_fit(680., false).stacked);
+        assert!(header_fit(743., true).stacked && !header_fit(744., true).stacked);
     }
 
     #[test]

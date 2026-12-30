@@ -678,6 +678,9 @@ fn push(
     }
     let snap = still(cx);
     let start = GLIDE.with_borrow_mut(|g| {
+        if g.win != Some(window.window_handle()) {
+            *g = Glide::default();
+        }
         // A turn of the wheel the other way drops what was still to come.
         if g.left.y.signum() != by.y.signum() {
             g.left.y = px(0.);
@@ -691,7 +694,7 @@ fn push(
         !std::mem::replace(&mut g.running, true)
     });
     if start {
-        glide(cx);
+        glide(window, Instant::now());
     }
 }
 
@@ -722,53 +725,47 @@ const GLIDE_TAU: f32 = 0.045;
 /// times this before it stops, so a flick is a glide with that far to go.
 const COAST_TAU: f32 = 0.25;
 
-/// Steps what the wheel asked for out as pixel scrolls, on a 120 Hz clock of its own: it does not
-/// wait on frames, which stop coming once a list hits its end.
-fn glide(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        let mut last = Instant::now();
-        loop {
-            cx.background_executor().timer(Duration::from_millis(8)).await;
-            let dt = last.elapsed().as_secs_f32();
-            last = Instant::now();
-            let (ev, win, more) = GLIDE.with_borrow_mut(|g| {
-                let mut take = g.step(dt);
-                // A step with no vertical part is read as a vertical one by a scroller that only
-                // goes up and down.
-                if take.y == px(0.) {
-                    take.y = px(1e-4);
-                }
-                let ev = ScrollEvent {
-                    position: g.at,
-                    delta: ScrollDelta::Pixels(take),
-                    modifiers: g.modifiers,
-                    touch_phase: TouchPhase::Moved,
-                    // What turns the volume with the wheel leaves a finger's scroll alone, and a
-                    // flick must not run the volume up.
-                    source: if g.coast { ScrollSource::Touch } else { ScrollSource::Pointer },
-                };
-                // Nothing left is also a flick that was stopped.
-                g.running = g.left != Default::default();
-                g.coast &= g.running;
-                (ev, g.win.filter(|_| take.magnitude() > 0.001), g.running)
-            });
-            let gone = win.is_some_and(|win| {
-                win.update(cx, |_, window, cx| {
-                    GLIDE.with_borrow_mut(|g| g.stepping = true);
-                    window.dispatch_event(gpui::PlatformInput::Scroll(ev), cx);
-                    GLIDE.with_borrow_mut(|g| g.stepping = false);
-                })
-                .is_err()
-            });
-            if gone {
-                GLIDE.with_borrow_mut(|g| *g = Glide::default());
+/// Deliver one accumulated scroll per presented frame. GPUI wakes its frame source for
+/// on_next_frame even at a list boundary. Dropped frames must not produce catch-up bursts.
+fn glide(window: &Window, last: Instant) {
+    window.on_next_frame(move |window, cx| {
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().min(1. / 30.);
+        let event = GLIDE.with_borrow_mut(|g| {
+            if g.win != Some(window.window_handle()) || !g.running {
+                return None;
             }
-            if gone || !more {
-                break;
+            let source = if g.coast { ScrollSource::Touch } else { ScrollSource::Pointer };
+            let mut take = g.step(dt);
+            g.running = g.left != Default::default();
+            g.coast &= g.running;
+            if take == Default::default() {
+                return None;
+            }
+            // Prevent a horizontal-only step from being consumed by a vertical scroller.
+            if take.y == px(0.) {
+                take.y = px(1e-4);
+            }
+            g.stepping = true;
+            Some(ScrollEvent {
+                position: g.at,
+                delta: ScrollDelta::Pixels(take),
+                modifiers: g.modifiers,
+                touch_phase: TouchPhase::Moved,
+                source,
+            })
+        });
+        if let Some(ev) = event {
+            window.dispatch_event(gpui::PlatformInput::Scroll(ev), cx);
+            let more = GLIDE.with_borrow_mut(|g| {
+                g.stepping = false;
+                g.running && g.win == Some(window.window_handle())
+            });
+            if more {
+                glide(window, now);
             }
         }
-    })
-    .detach();
+    });
 }
 
 impl Glide {
@@ -826,6 +823,24 @@ mod tests {
         }
         assert!((way + 500.).abs() < 0.1, "{way}");
         assert!((1.5..2.).contains(&time), "{time}");
+    }
+
+    #[test]
+    fn wheel_distance_is_independent_of_frame_rate() {
+        for hz in [30., 60., 90., 120., 144.] {
+            let mut g = Glide { left: point(px(0.), px(-180.)), ..Default::default() };
+            let mut distance = 0.;
+            for _ in 0..150 {
+                if g.left == Default::default() {
+                    break;
+                }
+                let dy = f32::from(g.step(1. / hz).y);
+                assert!(dy < 0.);
+                distance += dy;
+            }
+            assert!((distance + 180.).abs() < 0.01);
+            assert_eq!(g.left, Default::default());
+        }
     }
 
     #[test]

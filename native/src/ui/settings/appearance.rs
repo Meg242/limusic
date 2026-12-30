@@ -379,6 +379,13 @@ impl Settings {
 
         let mut player = vec![
             self.layout_switch(
+                crate::ui::bar::FLOATING_KEY,
+                "floating_player",
+                |p| p.floating,
+                |p, on| p.floating = on,
+                cx,
+            ),
+            self.layout_switch(
                 CLASSIC_KEY,
                 "classic_player",
                 |p| p.classic,
@@ -1896,8 +1903,11 @@ fn zoom_row(window: &Window, cx: &App) -> Row {
         .disabled(!on)
         .when(!on, |b| b.cursor_default())
     };
-    let more =
-        if grow { t("dialogs.shortcuts.zoom_in") } else { t("settings.themes.zoom_screen_limit") };
+    let more = if zoom::held_by_screen(window, cx) {
+        t("settings.themes.zoom_screen_limit")
+    } else {
+        t("dialogs.shortcuts.zoom_in")
+    };
     Row::new("settings.themes.zoom").hint("settings.themes.zoom_hint").control(
         div()
             .flex()

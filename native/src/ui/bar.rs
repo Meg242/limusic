@@ -1,4 +1,4 @@
-//! The player bar (`PlayerBar.svelte`, refined past it, D72): a card floating over the page at
+//! The player bar (`PlayerBar.svelte`): a footer or optional floating card at
 //! the window's foot with what is playing, the transport over the seek row, the sound and the
 //! views (lyrics, queue, the player). Clicking anywhere on it that is not a control opens or
 //! closes the player view.
@@ -53,6 +53,9 @@ pub struct PlayerBar {
 /// The card: its height, the air left above it in [`super::BAR_H`], and its margin from the
 /// window's foot (and from its sides when it spans the window).
 pub(super) const CARD_H: f32 = 68.;
+pub(super) const FLOATING_KEY: &str = "native_floating_player";
+/// Classic transport (36 + 4 + 16), vertical padding and top divider.
+pub(super) const DOCK_H: f32 = 77.;
 pub(super) const CARD_TOP: f32 = 8.;
 pub(super) const CARD_SIDE: f32 = 12.;
 /// Its width at most, the least it takes before spanning the window instead, and the page it
@@ -103,7 +106,11 @@ pub(super) fn card_box(w: f32, beside: f32) -> (f32, f32, bool) {
 
 /// [`card_box`] for the window and the columns now open.
 pub(super) fn card_now(window: &Window, cx: &gpui::App) -> (f32, f32, bool) {
-    let beside = super::now::beside(cx.global::<nav::Ui>().panels.read(cx), window);
+    let p = cx.global::<nav::Ui>().panels.read(cx);
+    if !p.floating {
+        return (0., f32::from(window.viewport_size().width), true);
+    }
+    let beside = super::now::beside(p, window);
     card_box(f32::from(window.viewport_size().width), beside)
 }
 
@@ -140,6 +147,9 @@ fn episode_keeps(card_w: f32) -> (bool, bool) {
 /// the card: [`super::BAR_H`] where the card is over it, else none. Its background still runs to
 /// the window's foot, under the card.
 pub(super) fn under_card(x0: f32, x1: f32, window: &Window, cx: &gpui::App) -> f32 {
+    if !cx.global::<nav::Ui>().panels.read(cx).floating {
+        return 0.;
+    }
     let (x, w, _) = card_now(window, cx);
     if x < x1 && x + w > x0 {
         super::BAR_H
@@ -634,6 +644,11 @@ impl Render for PlayerBar {
         // `appearance.emptyClickTogglesPlayer`: a click on the bar's empty space opens or closes
         // the player view.
         let empty_click = p.empty_click;
+        let floating = p.floating;
+        let edge = theme.border;
+        let cover_size = if floating { COVER } else { 48. };
+        let play_size = if floating { PLAY } else { 36. };
+        let seek_max = if floating { 520. } else { 448. };
         let playing = pb.playing;
         // While the volume is dragged its slider leads: the saved level follows on release.
         let volume =
@@ -666,8 +681,17 @@ impl Render for PlayerBar {
         });
         // The card's width as the shell lays it out.
         let (_, card_w, _) = card_now(window, cx);
-        let (heart_room, slider, save_room) =
-            (card_w >= HEART_W, slider_w(card_w), card_w >= SAVE_W);
+        let (heart_room, slider, save_room) = (
+            card_w >= HEART_W,
+            if floating {
+                slider_w(card_w)
+            } else {
+                // Reserve space for the speaker, device picker, views and gaps.
+                let width = ((card_w - 64.) / 3.5 - 194.).min(100.).floor();
+                (width >= 48.).then_some(width)
+            },
+            card_w >= SAVE_W,
+        );
 
         // The sleep timer pauses this computer, so nothing of it while the bar is another device's.
         let remote = super::devices::model(cx).read(cx).remote();
@@ -691,12 +715,12 @@ impl Render for PlayerBar {
                 window,
                 cx,
                 move |art, _, cx| match art {
-                    Some(a) => motion::art(a).size(px(COVER)).rounded(r).into_any_element(),
-                    None => placeholder(px(COVER), r, cx).into_any_element(),
+                    Some(a) => motion::art(a).size(px(cover_size)).rounded(r).into_any_element(),
+                    None => placeholder(px(cover_size), r, cx).into_any_element(),
                 },
             )
             .into_any_element(),
-            None => placeholder(px(COVER), r, cx).into_any_element(),
+            None => placeholder(px(cover_size), r, cx).into_any_element(),
         };
         // A hairline holds the cover's edge on a card of the same colour. Like the title, the
         // cover opens the song's album, dimming a little under the pointer.
@@ -710,7 +734,7 @@ impl Render for PlayerBar {
             .id("bar-cover-link")
             .relative()
             .flex_none()
-            .size(px(COVER))
+            .size(px(cover_size))
             .child(art)
             .child(
                 div()
@@ -767,7 +791,7 @@ impl Render for PlayerBar {
                 window,
                 cx,
             );
-            px(motion::lerp(PLAY / 2., PLAY / 3., t))
+            px(motion::lerp(play_size / 2., play_size / 3., t))
         });
 
         let saved = song
@@ -815,7 +839,7 @@ impl Render for PlayerBar {
             .min_w_0()
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(if card_w < 720. && !floating { 4. } else { 12. }))
             .child(art)
             .child(
                 div()
@@ -1029,9 +1053,9 @@ impl Render for PlayerBar {
             Some("space"),
             button("toggle")
                 .primary()
-                .size(px(PLAY))
+                .size(px(play_size))
                 .when_some(round, |b, r| b.rounded(r))
-                .squeeze(round.map(|r| (r, px(PLAY * 10. / 42.))))
+                .squeeze(round.map(|r| (r, px(play_size * 10. / 42.))))
                 // The kit pads a button with children as a labelled one (10 px a side), which
                 // squeezed the 20 px glyphs into 12 and drew the pause bars squashed.
                 .p_0()
@@ -1080,7 +1104,7 @@ impl Render for PlayerBar {
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
+            .gap(px(if floating { 8. } else { 4. }))
             .child(first)
             .when(keep_steps, |d| d.child(prev))
             .children(back)
@@ -1094,7 +1118,7 @@ impl Render for PlayerBar {
         let seek_row = if live {
             div()
                 .w_full()
-                .max_w(px(520.))
+                .max_w(px(seek_max))
                 .h(px(16.))
                 .flex()
                 .items_center()
@@ -1103,10 +1127,13 @@ impl Render for PlayerBar {
         } else {
             // Cached, so its clock redraws the row alone: gpui-fast draws a view around a dirty
             // nested view from last frame only when that view is cached.
-            div().w_full().max_w(px(520.)).child(
-                AnyView::from(self.seek_row.clone())
-                    .cached(gpui::StyleRefinement::default().w_full().h(SEEK_ROW_H)),
-            )
+            div().w_full().max_w(px(seek_max)).child(AnyView::from(self.seek_row.clone()).cached(
+                gpui::StyleRefinement::default().w_full().h(if floating {
+                    SEEK_ROW_H
+                } else {
+                    gpui::Rems(1.)
+                }),
+            ))
         };
 
         // The sound: the speaker (its icon follows the level; a click mutes) and the level. Tempo,
@@ -1171,7 +1198,7 @@ impl Render for PlayerBar {
             .gap_0p5()
             .p(px(2.))
             .rounded(theme::radius_4xl())
-            .bg(wash)
+            .when(floating, |d| d.bg(wash))
             .child({
                 // Karaoke's switch is in the lyrics footer; the dot says it is on, and where.
                 let dot = super::karaoke::dot(now_id.as_deref(), cx);
@@ -1219,10 +1246,10 @@ impl Render for PlayerBar {
             .flex()
             .items_center()
             .justify_end()
-            .gap_3()
+            .gap(px(if card_w < 720. && !floating { 2. } else { 12. }))
             .when(!remote, |d| d.child(volume_group))
             // Right of the level, which hangs out to the left of the speaker.
-            .child(super::devices::bar_button(cx))
+            .when(floating || card_w >= 600. || remote, |d| d.child(super::devices::bar_button(cx)))
             .child(views);
 
         let sleep =
@@ -1233,11 +1260,11 @@ impl Render for PlayerBar {
             .flex()
             .flex_col()
             .items_center()
-            .gap_0p5()
+            .gap(px(if floating { 2. } else { 4. }))
             // The seek row's 6 px of air under its track, matched over the play button: the
             // transport and the track then span the cover's height, rather than the play button
             // riding up against the card's top edge.
-            .pt(px(6.))
+            .pt(px(if floating { 6. } else { 0. }))
             .child(transport)
             .child(seek_row)
             // Out of the flow, so the transport stays centred as it comes and goes: over the
@@ -1248,16 +1275,34 @@ impl Render for PlayerBar {
                     .absolute()
                     .right(px(7.))
                     .top(px(6.))
-                    .h(px(PLAY))
+                    .h(px(play_size))
                     .flex()
                     .items_center()
                     .child(pill)
             }));
         // The transport takes a quarter again what each side does: in a card narrower than the
         // window the title needs the room more than the seek row (the web's `flex-[1.5]`).
-        center.style().flex_grow = Some(1.25);
+        center.style().flex_grow = Some(if floating { 1.25 } else { 1.5 });
         center.style().flex_shrink = Some(1.);
         center.style().flex_basis = Some(px(0.).into());
+
+        if !floating {
+            return div()
+                .id("player-bar")
+                .occlude()
+                .size_full()
+                .flex()
+                .items_center()
+                .gap(px(if card_w < 720. { 6. } else { 16. }))
+                .px(px(if card_w < 720. { 8. } else { 16. }))
+                .border_t_1()
+                .border_color(edge)
+                .bg(card)
+                .when(empty_click, |d| d.on_click(self.panels(|p| p.set_player(!p.player))))
+                .child(track)
+                .child(center)
+                .child(right);
+        }
 
         // The card, floating over the page: rounded, bordered and shadowed, solid so the page
         // under it never shows through (D47), and holding the pointer, so nothing under it lights.

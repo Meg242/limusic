@@ -14,6 +14,7 @@ use super::{motion, toast, widgets};
 use crate::i18n::{t, tf};
 use crate::update::{self, Update};
 
+const DISMISSED_KEY: &str = "native_dismissed_update";
 const QUIET_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// The first quiet check waits, so it never competes with the first page's requests.
 const FIRST_AFTER: Duration = Duration::from_secs(10);
@@ -68,17 +69,17 @@ pub(super) fn init(state: &limusic_core::state::AppState, cx: &mut App) {
         failed: None,
         banner: state.db.get_setting("update_banner").as_deref() != Some("false"),
         beta: beta(&state.db),
-        dismissed: None,
+        dismissed: state.db.get_setting(DISMISSED_KEY),
         classic: None,
         classic_failed: None,
     });
     cx.spawn(async move |cx| {
         cx.background_executor().timer(FIRST_AFTER).await;
         loop {
-            // One on screen already: nothing to ask until it is installed or the app restarts.
+            // Check again even if a dismissed release is still listed in Settings.
             let quiet = cx.update(|cx| {
                 let u = cx.global::<Updates>();
-                u.banner && u.available.is_none()
+                u.banner && !u.checking && u.installing.is_none()
             });
             if quiet {
                 if let Err(e) = look(cx).await {
@@ -355,7 +356,7 @@ impl Render for Banner {
             window,
             cx,
         );
-        let row = div().absolute().left_0().right_0().bottom(px(super::foot(cx) + AIR));
+        let row = div().absolute().left_0().right_0().bottom(px(super::window_foot(cx) + AIR));
         let Some(up) = self.last.clone().filter(|_| shown > 0.) else { return row };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -410,6 +411,7 @@ impl Render for Banner {
                         muted,
                         cx,
                         move |_, _, cx| {
+                            super::nav::state(cx).db.set_setting(DISMISSED_KEY, &version);
                             let version = version.clone();
                             cx.update_global::<Updates, _>(|u, _| u.dismissed = Some(version));
                         },

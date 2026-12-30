@@ -114,17 +114,31 @@ use widgets::*;
 /// much under its last row (D72).
 const BAR_H: f32 = bar::CARD_H + bar::CARD_TOP + bar::CARD_SIDE;
 
-/// [`BAR_H`] while the card is up (something is loaded), else nothing: for what floats at the
-/// page's foot itself (the selection bar, Home's way up), which sits above the card.
+/// Only an overlay consumes space inside the scrolling viewport.
 pub(super) fn foot(cx: &App) -> f32 {
-    if cx.global::<Ui>().playback.read(cx).now.is_some() {
+    let ui = cx.global::<Ui>();
+    if ui.panels.read(cx).floating && ui.playback.read(cx).now.is_some() {
         BAR_H
     } else {
         0.
     }
 }
+
+/// Notifications are positioned against the entire window, outside the page.
+fn window_foot(cx: &App) -> f32 {
+    let ui = cx.global::<Ui>();
+    let p = ui.panels.read(cx);
+    if p.theater || ui.playback.read(cx).now.is_none() {
+        0.
+    } else {
+        p.bar_height()
+    }
+}
+
 /// The side panels' width (`w-80`).
 const PANEL_W: f32 = 320.;
+/// Under this window height, less than its minimum at 100%, the queue panel drops its title.
+const SHORT: f32 = 480.;
 
 /// Open the app over the engine: its models, then the main window, or only the tray when the
 /// system started it at login with Start minimized on (`start_hidden`). Whether a window opened.
@@ -705,6 +719,8 @@ pub struct Panels {
     pub lyrics: bool,
     /// The classic player layout (`appearance.classicPlayer`).
     pub classic: bool,
+    /// Float the transport over the page instead of giving it a row.
+    pub floating: bool,
     /// Queue and lyrics stay side panels while the view is open (`appearance.tabbedPlayer` off).
     pub untabbed: bool,
     /// Theater mode is up (theater.rs), and whether opening it made the window fullscreen.
@@ -747,6 +763,7 @@ impl Default for Panels {
             queue: false,
             lyrics: false,
             classic: false,
+            floating: false,
             untabbed: false,
             theater: false,
             theater_fs: false,
@@ -766,9 +783,18 @@ impl Default for Panels {
 }
 
 impl Panels {
+    fn bar_height(&self) -> f32 {
+        if self.floating {
+            BAR_H
+        } else {
+            bar::DOCK_H
+        }
+    }
+
     /// The player view's switches, as Settings left them.
     fn load(db: &limusic_core::db::Db) -> Self {
         Panels {
+            floating: db.get_setting(bar::FLOATING_KEY).as_deref() == Some("1"),
             classic: db.get_setting(now::CLASSIC_KEY).as_deref() == Some("1"),
             untabbed: db.get_setting(now::TABBED_KEY).as_deref() == Some("0"),
             theater_lyrics: db.get_setting(theater::LYRICS_KEY).as_deref() != Some("0"),
@@ -887,6 +913,8 @@ pub struct Shell {
     search: Entity<SearchPage>,
     /// The titlebar's search field and its typeahead.
     top_search: Entity<topbar::TopSearch>,
+    /// Windows recreates the shell whenever the frame changes.
+    system_caption: bool,
     library: Entity<LibraryPage>,
     history: Entity<HistoryPage>,
     stats: Entity<StatsPage>,
@@ -1082,8 +1110,7 @@ impl Shell {
             this.want_lyrics(cx);
             cx.notify();
         }));
-        // Moved to another screen: the zoom it draws at is the largest that screen fits, up to the
-        // one chosen (nothing while that stays the same).
+        // On another screen, the zoom is the largest that one fits, up to the one chosen.
         subs.push(cx.observe_window_bounds(window, |this, window, cx| {
             zoom::follow_screen(window, cx);
             // Once it rests: a drag reports every step.
@@ -1160,6 +1187,7 @@ impl Shell {
             cx.notify();
         }));
         let mut shell = Shell {
+            system_caption: cfg!(windows) && system_frame(&state.db),
             moved: gpui::Task::ready(()),
             state,
             models,
@@ -1529,7 +1557,7 @@ impl Shell {
 
     /// A side panel over the page's right edge: the card at 95%, a border and a shadow.
     fn side_panel(
-        title: String,
+        title: Option<String>,
         body: AnyView,
         extra: Option<gpui::AnyElement>,
         cx: &App,
@@ -1550,7 +1578,7 @@ impl Shell {
             .when(!material, |d| d.border_l_1())
             .border_color(theme.border)
             .shadow_2xl()
-            .child(
+            .children(title.map(|title| {
                 div()
                     .flex_none()
                     .flex()
@@ -1567,8 +1595,8 @@ impl Shell {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .children(extra),
-            )
+                    .children(extra)
+            }))
             .child(body.cached(fill))
     }
 }
@@ -1591,6 +1619,7 @@ impl Render for Shell {
         // Theater covers everything, the titlebar and the bar included: fullscreen means
         // fullscreen. With nothing playing there is nothing to show, and it closes.
         let theater = p.theater;
+        let floating = p.floating;
         if theater && !playing {
             cx.defer_in(window, |_, window, cx| theater::set_open(false, window, cx));
         }
@@ -1724,12 +1753,11 @@ impl Render for Shell {
             (page_view.entity_id(), list, at)
         });
         let scrollbar = self.scrolled.as_ref().filter(|_| np < 1.).map(|(page, list, _)| {
-            let (w, x0) = (f32::from(window.viewport_size().width), sidebar::width(window));
-            // Where the side panels start, and the card only where it reaches the bar.
-            let x1 = x0 + detail::page_width(window, cx);
+            // The page ends where the side panels start; the card only where it reaches the bar.
+            let x1 = detail::clear_width(window, cx);
             let track = f32::from(gpui_component::scroll::Scrollbar::width());
             let foot = if playing { bar::under_card(x1 - track, x1, window, cx) } else { 0. };
-            scrollbar::over(list, w - x1, foot).id(("page-scrollbar", *page))
+            scrollbar::over(list, 0., foot).id(("page-scrollbar", *page))
         });
 
         // The side panels slide 32px in from the right as they fade (`fly x: 32`), and back out.
@@ -1768,7 +1796,7 @@ impl Render for Shell {
             )
             .size(px(24.));
             let panel = Self::side_panel(
-                t("lyrics.title"),
+                Some(t("lyrics.title")),
                 AnyView::from(self.lyrics_view.clone()),
                 Some(toggle.into_any_element()),
                 cx,
@@ -1785,7 +1813,10 @@ impl Render for Shell {
             }
         });
         let queue_panel = (q > 0.).then(|| {
-            Self::side_panel(t("queue.title"), AnyView::from(self.queue_list.clone()), None, cx)
+            // A short window, as at a large interface scale, gives the title's row to the songs:
+            // the bar's lit button names the panel.
+            let title = (window.viewport_size().height >= px(SHORT)).then(|| t("queue.title"));
+            Self::side_panel(title, AnyView::from(self.queue_list.clone()), None, cx)
                 .w(px(PANEL_W))
                 .flex_none()
                 .relative()
@@ -1798,19 +1829,26 @@ impl Render for Shell {
         // leaves at once, as the web's does. Its card floats over the page, clear of a column at
         // the window's right while there is room, else over it (D72, D80); it narrows to that
         // room and widens back as the column comes and goes, from the last column it cleared.
-        let beside = now::beside(self.panels.read(cx), window);
+        let beside = if floating { now::beside(self.panels.read(cx), window) } else { 0. };
         let last = window.use_keyed_state("card-beside", cx, |_, _| beside);
         if beside > 0. {
             last.update(cx, |b, _| *b = beside);
         }
         let clear =
             motion::follow("card-beside", beside > 0., normal, enter.clone(), false, window, cx);
-        let bar_in = motion::follow("bar-in", playing, motion::RISE, enter, false, window, cx);
+        let bar_in =
+            motion::follow("bar-in", playing && floating, motion::RISE, enter, false, window, cx);
         let (x0, w0, _) = bar::card_box(w, 0.);
         let (x1, w1, _) = bar::card_box(w, *last.read(cx));
         let (card_x, card_w) =
             (motion::lerp(x0, x1, clear).round(), motion::lerp(w0, w1, clear).round());
         let titlebar = self.titlebar(window, cx);
+
+        // What floats over a page stays over what shows of it, clear of the side panels. The box
+        // holds no hitbox of its own: the page under it keeps its pointer.
+        let page_w = px(detail::page_width(window, cx).max(0.));
+        let over_page =
+            |view: AnyView| div().absolute().top_0().left_0().h_full().w(page_w).child(view);
 
         let main = div()
             .flex_1()
@@ -1853,21 +1891,31 @@ impl Render for Shell {
                                     .child(AnyView::from(self.home.read(cx).sky.clone())),
                             )
                         })
-                        .child(page_view.cached(fill().relative().top(px(rise)))),
+                        // A page that scrolls ends where an open side panel starts, as its
+                        // scrollbar does, so nothing at its right end is under the panel.
+                        .child(page_view.cached({
+                            let page = fill().relative().top(px(rise));
+                            match self.scrolled.is_some() {
+                                true => page.w(page_w),
+                                false => page,
+                            }
+                        })),
                 )
             })
             // Hovers over the page, under everything that covers it (D24).
             .when(np < 1., |d| d.child(hover::layer(&cx.global::<Ui>().hover)))
             .children(scrollbar)
             .when(np < 1. && page == Page::Home, |d| {
-                d.child(AnyView::from(self.home.read(cx).up.clone()))
+                d.child(over_page(AnyView::from(self.home.read(cx).up.clone())))
             })
             .when(np < 1. && self.editor.is_some() && matches!(page, Page::Editor(_)), |d| {
                 d.child(div().absolute().size_0().child(AnyView::from(self.playhead.clone())))
             })
-            .when_some(select_bar.filter(|_| np < 1.), |d, bar| d.child(bar))
-            .when_some(now_pill.filter(|_| np < 1.), |d, pill| d.child(AnyView::from(pill)))
-            .when_some(dock.filter(|_| np < 1.), |d, dock| d.child(AnyView::from(dock)))
+            .when_some(select_bar.filter(|_| np < 1.), |d, bar| d.child(over_page(bar)))
+            .when_some(now_pill.filter(|_| np < 1.), |d, pill| {
+                d.child(over_page(AnyView::from(pill)))
+            })
+            .when_some(dock.filter(|_| np < 1.), |d, dock| d.child(over_page(AnyView::from(dock))))
             .when(np > 0., |d| {
                 d.child(
                     div()
@@ -1937,8 +1985,13 @@ impl Render for Shell {
                     )
                     .child(main),
             )
-            // Over everything the window draws, the hover layer and the panels included.
-            .when(playing, |d| {
+            // A real footer under the sidebar, page and panels. It never follows a panel.
+            .when(playing && !floating, |d| {
+                d.child(div().w_full().flex_none().h(px(bar::DOCK_H)).overflow_hidden().child(
+                    AnyView::from(self.bar.clone()).cached(StyleRefinement::default().size_full()),
+                ))
+            })
+            .when(playing && floating, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -2000,6 +2053,18 @@ fn sheet_corner(frame: gpui::Hsla) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::{Panels, Tab};
+
+    #[test]
+    fn fixed_bar_is_the_default_and_independent_of_the_player_view() {
+        let mut p = Panels::default();
+        assert!(!p.floating);
+        assert_eq!(p.bar_height(), super::bar::DOCK_H);
+        p.classic = true;
+        p.queue = true;
+        assert_eq!(p.bar_height(), super::bar::DOCK_H);
+        p.floating = true;
+        assert_eq!(p.bar_height(), super::BAR_H);
+    }
 
     #[test]
     fn panels_follow_the_tabbed_rules() {

@@ -33,6 +33,10 @@ on:
     branches: [dev]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      fork_source:
+        type: boolean
+        default: false
 
 # The workflow's name in the group: called from native-release.yml it runs under that one's name,
 # so a push to dev during a release never cancels the release's builds, nor the reverse.
@@ -45,6 +49,7 @@ permissions:
 
 jobs:
   linux:
+    if: ${{ !inputs.fork_source }}
     # 24.04 for libmpv 2 (22.04 ships libmpv 1, which the libmpv2 crate cannot use). Its glibc,
     # 2.39, is the floor for the Linux test build.
     runs-on: ubuntu-24.04
@@ -148,6 +153,13 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: ${{ !inputs.fork_source }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.fork_source
+        with:
+          name: fork-source
+      - if: inputs.fork_source
+        run: tar -xzf fork-source.tar.gz
 
       - name: Rust (MSVC)
         shell: bash
@@ -245,6 +257,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: ${{ !inputs.fork_source }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.fork_source
+        with:
+          name: fork-source
+      - if: inputs.fork_source
+        run: tar -xzf fork-source.tar.gz
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -274,7 +293,7 @@ jobs:
           path: limusic-native-setup.exe
           retention-days: 14
 
-  # The new app retires the classic one on Windows (native/src/takeover.rs), against the real 1.5.0
+  # The new app retires the classic one on Windows (native/src/takeover.rs), against the fork 1.6.0-meg.1
   # setup. Goes with the classic app's last release workflows.
   windows-takeover:
     needs: windows-setup
@@ -282,12 +301,19 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: ${{ !inputs.fork_source }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.fork_source
+        with:
+          name: fork-source
+      - if: inputs.fork_source
+        run: tar -xzf fork-source.tar.gz
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: limusic-native-windows-setup
           path: setup
 
-      - name: Take over from 1.5.0
+      - name: Take over from 1.6.0-meg.1
         shell: pwsh
         run: ./native/packaging/windows/test-takeover.ps1 -Setup setup/limusic-native-setup.exe

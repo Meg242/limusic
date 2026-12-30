@@ -252,6 +252,7 @@ const TABLE: &[(Tab, Option<&str>, &[R])] = &[
         Tab::Themes,
         Some("settings.sections.player_view"),
         &[
+            ("settings.themes.floating_player", Some("settings.themes.floating_player_hint"), None),
             ("settings.themes.classic_player", Some("settings.themes.classic_player_hint"), None),
             ("settings.themes.cover_lyric", Some("settings.themes.cover_lyric_hint"), None),
             (

@@ -1,0 +1,164 @@
+name: Fork Windows Release
+
+# The scheduled run follows stable 2.x releases. Manual runs also package local changes.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-windows-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Meg242/limusic' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      upstream: ${{ steps.source.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the current official 2.x release in this runner
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=SimoHypers/limusic
+          tag=$(gh api "repos/$repo/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            grep -E '^v2\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          base=${tag#v}
+          releases=$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --exclude-drafts \
+            --exclude-pre-releases --json tagName --jq '.[].tagName')
+          n=$(awk -v prefix="$tag+meg." 'BEGIN {if(prefix=="v2.0.1+meg.") max=3} index($0,prefix)==1 {v=substr($0,length(prefix)+1)+0; if(v>max) max=v} END {print max+0}' <<<"$releases")
+          if [[ "$GITHUB_EVENT_NAME" == schedule && $n -gt 0 ]]; then
+            echo "$tag is already released"
+            exit 0
+          fi
+          git fetch --no-tags "https://github.com/$repo.git" "refs/tags/$tag"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git merge --no-commit --no-ff "$sha"
+          version="$base+meg.$((n+1))"
+          for f in Cargo.toml native/Cargo.toml; do
+            grep -Fxq "version = \"$base\"" "$f"
+            sed -i "s/^version = \"$base\"$/version = \"$version\"/" "$f"
+          done
+          # Only local packages, never unrelated registry crates at the same version.
+          sed -i -E '/^name = "(innertube|karaoke|limusic-core|limusic-native|limusic-login|listen-protocol|player|sync-server|limusic-sync-server)"$/ {n;s/^version = "'"$base"'"$/version = "'"$version"'"/;}' Cargo.lock native/Cargo.lock
+          grep -Fq 'Meg242/limusic/releases/download/native/latest.json' native/src/update.rs
+          grep -Fq 'AUTOMIX_SETTING_NORMAL' crates/innertube/src/endpoints.rs
+          if grep -q 'freshen_radio' crates/core/src/state.rs; then exit 1; fi
+          git add Cargo.toml native/Cargo.toml Cargo.lock native/Cargo.lock
+          git archive --format=tar.gz -o fork-source.tar.gz "$(git write-tree)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "upstream=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.source.outputs.version != ''
+        with:
+          name: fork-source
+          path: fork-source.tar.gz
+          retention-days: 7
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
+    uses: ./.github/workflows/native.yml
+    with:
+      fork_source: true
+
+  engine:
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: fork-source
+      - run: tar -xzf fork-source.tar.gz
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev libdbus-1-dev libmpv-dev
+      - run: cargo test --locked --all
+      - run: cargo fmt --all --check
+      - run: cd native && cargo fmt --check
+
+  publish:
+    needs: [prepare, windows, engine]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      SETUP: limusic_${{ needs.prepare.outputs.version }}_x64-setup.exe
+    steps:
+      # No build scripts or downloaded executables run in the signing job.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: limusic-native-windows-setup
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: fork-source
+      - name: Prepare signer and verify file type
+        run: |
+          set -euo pipefail
+          cmp -s -n 2 limusic-native-setup.exe <(printf MZ)
+          mv limusic-native-setup.exe "$SETUP"
+          npm install -g @tauri-apps/cli@2.11.5
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y minisign
+      - name: Sign and check with the classic fork public key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          tauri signer sign "$SETUP"
+          base64 -d "$SETUP.sig" > setup.minisig
+          key='dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGRjdGQkNENzUzMkVCNTkKUldSWjZ6SjF6ZnYzeitkdnFCaXpucVZpV1gxU2pqc2E1a09zS3hES0o5MFJPNVR4OWF4dFRqVEsK'
+          tar -xOzf fork-source.tar.gz native/src/update.rs | grep -F "const PUBKEY: &str = \"$key\";"
+          echo "$key" | base64 -d > fork.pub
+          minisign -Vm "$SETUP" -p fork.pub -x setup.minisig
+      - name: Publish installer, keep classic fallback and move native channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export GH_REPO="$GITHUB_REPOSITORY"
+          tag="v$VERSION"
+          gh release download v1.6.0-meg.1 -p latest.json
+          jq -e '.version=="1.6.0-meg.1" and .platforms["windows-x86_64"].signature' latest.json >/dev/null
+          url="https://github.com/$GH_REPO/releases/download/$tag/$SETUP"
+          jq -n --arg v "$VERSION" --arg url "${url//+/%2B}" --rawfile sig "$SETUP.sig" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version:$v,notes:"",pub_date:$date,rollout:{"windows-x86_64-nsis":100},
+              platforms:{"windows-x86_64-nsis":{url:$url,signature:($sig|rtrimstr("\n"))}}}' > native.json
+          gh release create "$tag" "$SETUP" "$SETUP.sig" latest.json native.json fork-source.tar.gz \
+            --target "$GITHUB_SHA" --title "Limusic $VERSION" --latest \
+            --notes "Windows x64 with YouTube Music automix ordering and signed fork updates. Based on SimoHypers/limusic@$UPSTREAM. The matching source is fork-source.tar.gz."
+          curl --fail --location --retry 5 --retry-all-errors --silent --show-error "$(jq -r '.platforms["windows-x86_64-nsis"].url' native.json)" -o downloaded.exe
+          cmp "$SETUP" downloaded.exe
+          mkdir channel
+          cp native.json channel/latest.json
+          if gh release view native >/dev/null 2>&1; then
+            gh release upload native channel/latest.json --clobber
+          else
+            gh release create native channel/latest.json --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title 'Native update channel' --notes 'Signed Windows installer metadata for the classic and native updaters.'
+          fi
+          curl -fsSL --retry 5 --retry-all-errors "https://github.com/$GH_REPO/releases/download/native/latest.json?t=$(date +%s)" -o verified.json
+          cmp native.json verified.json

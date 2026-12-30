@@ -18,9 +18,9 @@ use base64::Engine as _;
 
 /// The channel's manifest: the `native` prerelease, moved to each release as it is published. Not
 /// the Latest release's own `latest.json`: that one is the classic app's (D142).
-const MANIFEST: &str = "https://github.com/SimoHypers/limusic/releases/download/native/latest.json";
+const MANIFEST: &str = "https://github.com/Meg242/limusic/releases/download/native/latest.json";
 /// The Tauri app's updater key: every Limusic build is signed with it.
-const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk0MENDMzA1NUFGMDI0NTQKUldSVUpQQmFCY01NbENPbW9XOTRvVU9YQ2lCQytOU2RyeDhHNFhkWHlNc1dITkFmbkd1ZTBlM1gK";
+const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGRjdGQkNENzUzMkVCNTkKUldSWjZ6SjF6ZnYzeitkdnFCaXpucVZpV1gxU2pqc2E1a09zS3hES0o5MFJPNVR4OWF4dFRqVEsK";
 /// Beside the AppImage or the `.app`, what the update is written or unpacked into before the swap.
 #[cfg_attr(windows, allow(dead_code))]
 const NEW: &str = ".limusic-new";
@@ -31,9 +31,9 @@ const OLD: &str = ".limusic-old";
 const RELAUNCH: &str = "LIMUSIC_RELAUNCH";
 /// The classic (Tauri) app's own channel: its latest release, under the bare `<os>-<arch>` keys.
 const CLASSIC_MANIFEST: &str =
-    "https://github.com/SimoHypers/limusic/releases/latest/download/latest.json";
+    "https://github.com/Meg242/limusic/releases/latest/download/latest.json";
 /// The classic app's downloads, for a copy that cannot put it in its own place.
-pub const CLASSIC_PAGE: &str = "https://github.com/SimoHypers/limusic/releases/latest";
+pub const CLASSIC_PAGE: &str = "https://github.com/Meg242/limusic/releases/tag/v1.6.0-meg.1";
 /// The shared row the classic app reads at its start to hand its launches to this app (D119):
 /// written by its Try the new Limusic, deleted by Back to the classic app.
 pub const FRONT_KEY: &str = "native_front";
@@ -72,7 +72,7 @@ impl Update {
 /// A beta's tag is `native-v<version>`, a stable release's `v<version>` (native-release.yml).
 pub fn release_page(version: &str) -> String {
     let kind = if version.contains('-') { "native-v" } else { "v" };
-    format!("https://github.com/SimoHypers/limusic/releases/tag/{kind}{version}")
+    format!("https://github.com/Meg242/limusic/releases/tag/{kind}{version}")
 }
 
 /// The version a release's tag names, when it is one of this app's: the classic app's end at 1.x.
@@ -103,7 +103,17 @@ fn pick(
     let version = manifest["version"].as_str().ok_or("the manifest names no version")?;
     let version = version.trim_start_matches('v');
     let parse = |v: &str| semver::Version::parse(v).map_err(|e| format!("version {v}: {e}"));
-    if parse(version)? <= parse(current)? {
+    let (next, installed) = (parse(version)?, parse(current)?);
+    // A commit hash, repack or upstream build of the same version is not a fork update.
+    // Only the numbered meg revision is ordered within one release.
+    let revision = |v: &semver::Version| {
+        v.build.as_str().strip_prefix("meg.").and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
+    };
+    if !next
+        .cmp_precedence(&installed)
+        .then_with(|| revision(&next).cmp(&revision(&installed)))
+        .is_gt()
+    {
         return Ok(None);
     }
     entry(manifest, platform).map(Some)
@@ -148,7 +158,7 @@ pub async fn release_notes(need: Option<String>) -> Result<Vec<Notes>, String> {
     // shortcut: one page, GitHub's largest (100), shared with the Tauri app's releases and RCs; the
     // oldest previews drop off it in time. Page through if older notes are ever missed.
     let body = limusic_core::http::client()
-        .get("https://api.github.com/repos/SimoHypers/limusic/releases?per_page=100")
+        .get("https://api.github.com/repos/Meg242/limusic/releases?per_page=100")
         .header("User-Agent", user_agent())
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))
@@ -185,7 +195,7 @@ fn native_notes(list: &serde_json::Value) -> Vec<Notes> {
 }
 
 fn user_agent() -> String {
-    format!("Limusic/{} (https://github.com/SimoHypers/limusic)", env!("CARGO_PKG_VERSION"))
+    format!("Limusic/{} (https://github.com/Meg242/limusic)", env!("CARGO_PKG_VERSION"))
 }
 
 /// Asks the channel, and with `beta` its list of betas too. `LIMUSIC_UPDATE_MANIFEST` points it
@@ -716,6 +726,26 @@ pub fn wait_for_parent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_updates_advance_without_a_reinstall_loop() {
+        let key = "windows-x86_64-nsis";
+        let manifest = serde_json::json!({
+            "version": "2.0.1+meg.10",
+            "platforms": { "windows-x86_64-nsis": { "url": "setup", "signature": "sig" } }
+        });
+        assert!(pick(&manifest, "2.0.1+meg.9", key).unwrap().is_some());
+        assert!(pick(&manifest, "2.0.1+meg.10", key).unwrap().is_none());
+        assert!(pick(&manifest, "2.0.2+meg.1", key).unwrap().is_none());
+        let mut same = manifest.clone();
+        for version in ["2.0.1", "2.0.1+sha999", "2.0.1+meg.9", "2.0.1+meg.9.2"] {
+            same["version"] = version.into();
+            assert!(pick(&same, "2.0.1+meg.10", key).unwrap().is_none());
+        }
+        same["version"] = "2.0.2+meg.1".into();
+        assert!(pick(&same, "2.0.1+meg.10", key).unwrap().is_some());
+        assert!(release_page("2.0.1+meg.1").ends_with("/tag/v2.0.1+meg.1"));
+    }
 
     #[test]
     fn notes_keep_only_native_releases() {

@@ -2678,7 +2678,7 @@ impl DetailPage {
                                     index: Some(n),
                                     hide_thumb: album,
                                     active: self.now.as_deref() == Some(song.video_id.as_str()),
-                                    wide: window.viewport_size().width >= px(1024.),
+                                    wide: clear_width(window, cx) >= 1024.,
                                     select: pick,
                                     columns: cells,
                                     ..Default::default()
@@ -2958,8 +2958,19 @@ pub(super) fn page_width(window: &Window, cx: &App) -> f32 {
     let w = f32::from(window.viewport_size().width);
     let p = cx.global::<nav::Ui>().panels.read(cx);
     let open = p.show_queue() as u8 + p.show_lyrics() as u8;
+    page_width_in(w, super::sidebar::width_in(w), open)
+}
+
+/// The window's width less the open side panels, for what a page reads as the web's `lg`: beside a
+/// panel its rows have the room of a window that much narrower.
+pub(super) fn clear_width(window: &Window, cx: &App) -> f32 {
+    page_width(window, cx) + super::sidebar::width(window)
+}
+
+/// `page_width` in a window `w` wide, beside a sidebar `side` wide, with `open` side panels.
+pub(super) fn page_width_in(w: f32, side: f32, open: u8) -> f32 {
     let panels = if w < 1024. { 0. } else { super::PANEL_W * open as f32 };
-    w - super::sidebar::width_in(w) - panels
+    w - side - panels
 }
 
 /// An album's or playlist's cover: wide, a quarter of the page (250 to 320 px); compact, 184
@@ -3881,7 +3892,7 @@ impl Render for DetailPage {
                     }),
                 )
                 .size_full()
-                .pb(px(super::BAR_H)),
+                .pb(px(super::foot(cx))),
             )
             .children(pinned)
             .children(self.watch_picks(cx))

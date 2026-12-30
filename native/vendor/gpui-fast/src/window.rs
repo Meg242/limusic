@@ -3194,7 +3194,7 @@ impl Window {
 
     /// LIMUSIC: draw everything in the window `zoom` times larger, at the screen's resolution.
     /// The window keeps its size on screen and lays out again in fewer (or more) pixels; its
-    /// minimum grows with it, and a window smaller than the new minimum grows to it.
+    /// minimum shrinks below 100% but stays within its original size above 100%.
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
         let zoom = zoom.clamp(0.25, 4.);
         if zoom == self.zoom {
@@ -3202,7 +3202,9 @@ impl Window {
         }
         self.zoom = zoom;
         if let Some(min) = self.min_size {
-            let min = min.map(|d| d * zoom);
+            // LIMUSIC: cap the OS minimum, not the requested content scale. Growing
+            // a 620px minimum past the work area would put controls off screen.
+            let min = min.map(|d| d * zoom.min(1.));
             self.platform_window.set_minimum_size(min);
             let now = self.platform_window.content_size();
             let free = !self.platform_window.is_fullscreen() && !self.platform_window.is_maximized();

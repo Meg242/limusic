@@ -1017,12 +1017,13 @@ impl Shell {
         // asked which. The player view and theater cover the page, and its field with it.
         let on_page =
             nav.page == Page::Search && !(self.panels.read(cx).player && self.showing.is_some());
-        let folded = !on_page && search.read(cx).place(window).is_none();
+        let field = cx.global::<Bar>().has(Item::Search) && !on_page;
+        let folded = field && search.read(cx).place(window).is_none();
         let room = search.read(cx).room.clone();
         // Under Windows' own caption (Use system title bar) its buttons are the window's. Linux
         // needs nothing: the kit reads what the compositor granted, and keeps them where it
         // refused (GNOME).
-        let own_buttons = !(cfg!(windows) && super::system_frame(&nav::state(cx).db));
+        let own_buttons = !self.system_caption;
         let framed = cfg!(target_os = "linux")
             && !matches!(window.window_decorations(), Decorations::Client { .. });
         let controls = if own_buttons && !framed { CONTROLS } else { 0. };
@@ -1032,7 +1033,6 @@ impl Shell {
         // The account's own width is out of the sum already.
         let width = |i: Item| if i == Item::Account { 0. } else { i.width() };
         let [left, right] = bar.fit(space, |i| shows(i, cx), width);
-        let field = bar.has(Item::Search);
         let mut draw = |items: Vec<Item>, side: Side| -> Vec<AnyElement> {
             items.into_iter().map(|i| self.bar_item(i, side, window, cx)).collect()
         };
@@ -1061,7 +1061,7 @@ impl Shell {
                         .items_center()
                         .on_prepaint(move |b, window, _| {
                             let at = (f32::from(b.origin.x), f32::from(b.origin.x + b.size.width));
-                            if room.get() != Some(at) {
+                            if field && room.get() != Some(at) {
                                 room.set(Some(at));
                                 draw_again(window);
                             }
@@ -1080,7 +1080,7 @@ impl Shell {
                         // Cached: a text field writes to its own state as it draws, which counts as a
                         // change for a view that is not, and built the field again on every frame
                         // anything in the window moved.
-                        .when(field && !folded && !on_page, |d| {
+                        .when(field && !folded, |d| {
                             d.child(
                                 AnyView::from(search)
                                     .cached(StyleRefinement::default().size_full()),

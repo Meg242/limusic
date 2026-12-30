@@ -335,7 +335,7 @@ icons!(
     PlayCircleIcon,
     PlayIcon,
     PlayListAddIcon,
-    PlayListIcon,
+    TrackPlaylistIcon,
     PlayListRemoveIcon,
     Playlist02Icon,
     PlaylistIcon,

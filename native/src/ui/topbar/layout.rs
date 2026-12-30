@@ -191,7 +191,7 @@ impl gpui::Global for Bar {}
 
 impl Default for Bar {
     fn default() -> Self {
-        Bar { left: LEFT.into(), right: RIGHT.into(), search: true, always: Vec::new() }
+        Bar { left: LEFT.into(), right: RIGHT.into(), search: false, always: Vec::new() }
     }
 }
 
@@ -214,6 +214,7 @@ impl Bar {
             "right": keys(&self.right),
             "always": keys(&self.always),
             "off": keys(&off),
+            "search": self.search,
         })
     }
 
@@ -232,6 +233,7 @@ impl Bar {
         for item in items("always").into_iter().filter(|i| i.is_service()) {
             bar.set_always(item, true);
         }
+        bar.search = v["search"].as_bool().unwrap_or(false);
         for item in Self::comes_with() {
             if !bar.has(item) && (item == Account || !off.contains(&item)) {
                 bar.add(item);
@@ -242,7 +244,7 @@ impl Bar {
 
     /// What the bar comes with, less the dividers: one taken off is not missed.
     fn comes_with() -> impl Iterator<Item = Item> {
-        LEFT.into_iter().chain([Search]).chain(RIGHT).filter(|i| !i.is_divider())
+        LEFT.into_iter().chain(RIGHT).filter(|i| !i.is_divider())
     }
 
     pub fn side(&self, side: Side) -> &[Item] {
@@ -416,7 +418,10 @@ mod tests {
         let bar = Bar::read(&old);
         assert_eq!(bar.left, [Back]);
         assert_eq!(bar.right, [LastFm, ListenBrainz, Mini, Account]);
-        assert!(bar.search);
+        assert!(!bar.search);
+        let mut custom = bar.clone();
+        custom.add(Search);
+        assert_eq!(Bar::read(&custom.json()), custom);
         assert_eq!(Bar::read(&json!({})), {
             let mut bar = Bar::default();
             bar.right.retain(|i| !i.is_divider());
@@ -435,7 +440,7 @@ mod tests {
         bar.remove(Account);
         assert!(bar.has(Account));
         assert_eq!(bar.missing().iter().filter(|i| i.is_divider()).count(), 1);
-        assert!(!bar.missing().contains(&Search));
+        assert!(bar.missing().contains(&Search));
     }
 
     #[test]

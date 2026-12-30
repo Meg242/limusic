@@ -1341,6 +1341,17 @@ the maintainer asked for the photographs clear and a shadow on the words instead
 **Binds:** a new artist fact is a badge in that row; a new artist action goes in the ⋯ unless the
 maintainer asks for a button.
 
+### Windows fork override for D72, D103 and D157
+
+The default player is a 77 px footer in the window's column. Keep the floating card as an
+independent Appearance switch. Only that card needs a scroll inset. The title search is opt-in.
+Zoom never enlarges the operating system's minimum window size beyond the base minimum. A scale
+counts while a window filling the screen keeps 680 by 400 of its own pixels (`zoom::ROOM`), looser
+than D103's floor. In a window that short the sidebar scrolls and the queue panel drops its title.
+Under 1024 px the sidebar still starts as D73's rail, but from 760 px up its button and Ctrl+B open
+it (`native_sidebar_narrow_open`, apart from the wide window's fold): a 1080p laptop at 200% is
+768 px wide and could not open it at all.
+
 ### D72. The player bar is a floating card, its buttons grouped by what they do (2026-12-13, from the maintainer)
 Refines D39 and D64.
 **Decision:** the bar keeps the web's three columns and the seek row under the transport, with

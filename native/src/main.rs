@@ -36,6 +36,9 @@ use front::Msg;
 /// The version, plus the commit CI built it from, so a tester's report or log names its build.
 pub fn version() -> String {
     let version = env!("CARGO_PKG_VERSION");
+    if version.contains("+meg.") {
+        return version.into();
+    }
     match option_env!("GITHUB_SHA") {
         Some(sha) => format!("{version}+{}", &sha[..sha.len().min(8)]),
         None => version.into(),

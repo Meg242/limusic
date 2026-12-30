@@ -14,7 +14,8 @@ use crate::theme;
 use gpui::{
     canvas, div, list, point, prelude::*, px, radians, size, Anchor, AnyElement, App, Bounds,
     ClickEvent, Context, Corners, ElementId, Entity, FontWeight, ListAlignment, ListState,
-    MouseButton, Pixels, Point, SharedString, Subscription, Transformation, WeakEntity, Window,
+    MouseButton, Pixels, Point, ScrollEvent, SharedString, Subscription, Transformation,
+    WeakEntity, Window,
 };
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState};
@@ -47,18 +48,38 @@ pub(super) use tree::{ghost_of, Moved};
 pub(super) const WIDE: f32 = 240.;
 /// Its width folded to icons.
 const RAIL: f32 = 64.;
-/// Under this window width it is always the rail, as under the web's `lg`.
+/// The least of the library that shows. A window too short for it, as at a large interface scale,
+/// scrolls the whole sidebar instead of cutting off its links.
+const ROWS_MIN: f32 = 120.;
+/// Under this window width it starts as the rail, as under the web's `lg`, and is opened apart from
+/// the fold a wide window remembers.
 const NARROW: f32 = 1024.;
+/// Under this one it is always the rail: open, it would leave the page less than 520 px. A 1080p
+/// laptop at 200% is 768 px wide, as is a 1080p monitor at 250%.
+const LEAST: f32 = 760.;
 
 thread_local! {
     /// The user folded it (`native_sidebar_folded`). Every page that sizes itself from the window
     /// less the sidebar reads it, so it lives here and not in the view.
     static FOLDED: Cell<bool> = const { Cell::new(false) };
+    /// The user opened it in a narrow window (`native_sidebar_narrow_open`).
+    static NARROW_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The rail shows in a window `w` wide.
 fn railed(w: f32) -> bool {
-    FOLDED.get() || w < NARROW
+    if w < NARROW {
+        w < LEAST || !NARROW_OPEN.get()
+    } else {
+        FOLDED.get()
+    }
+}
+
+/// Whether the library takes a wheel step of `dy` (up is positive) for itself, scrolled `at` px down
+/// of the `max` it can go. At either end the step is the sidebar's, or the links above a full
+/// library could not be scrolled back to from over it.
+fn keeps_wheel(dy: f32, at: f32, max: f32) -> bool {
+    max > 0.5 && if dy > 0. { at > 0.5 } else { dy == 0. || at < max - 0.5 }
 }
 
 /// The sidebar's width in a window `w` wide.
@@ -77,6 +98,7 @@ pub(super) fn width(window: &Window) -> f32 {
 
 /// Native's own keys (D5): the Tauri app keeps its pins and its fold in the webview's storage.
 pub(super) const FOLDED_KEY: &str = "native_sidebar_folded";
+const NARROW_OPEN_KEY: &str = "native_sidebar_narrow_open";
 pub(super) const PINS_KEY: &str = "native_sidebar_pins";
 const SORT_KEY: &str = "native_sidebar_sort";
 const SHUT_KEY: &str = "native_sidebar_shut";
@@ -392,6 +414,7 @@ impl Sidebar {
         let db = &st.db;
         let folded = db.get_setting(FOLDED_KEY).as_deref() == Some("1");
         FOLDED.set(folded);
+        NARROW_OPEN.set(db.get_setting(NARROW_OPEN_KEY).as_deref() == Some("1"));
         let sort = db
             .get_setting(SORT_KEY)
             .and_then(|s| Sort::ALL.into_iter().find(|k| k.key() == s))
@@ -652,14 +675,18 @@ impl Sidebar {
             || (item.kind == "album" && name.as_deref() == Some(item.title.as_str()))
     }
 
-    /// Fold to the rail or open again (Ctrl+B). Under the web's `lg` it is always the rail.
+    /// Fold to the rail or open again (Ctrl+B). A narrow window keeps its own choice, and one under
+    /// [`LEAST`] is always the rail.
     pub(super) fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if f32::from(window.viewport_size().width) < NARROW {
+        let w = f32::from(window.viewport_size().width);
+        if w < LEAST {
             return;
         }
-        let folded = !FOLDED.get();
-        FOLDED.set(folded);
-        self.save(FOLDED_KEY, if folded { "1" } else { "0" }, cx);
+        let (flag, key) =
+            if w < NARROW { (&NARROW_OPEN, NARROW_OPEN_KEY) } else { (&FOLDED, FOLDED_KEY) };
+        let on = !flag.get();
+        flag.set(on);
+        self.save(key, if on { "1" } else { "0" }, cx);
         // Every page sizes itself from the window less the sidebar, cached ones too.
         window.refresh();
         cx.notify();
@@ -667,10 +694,11 @@ impl Sidebar {
 
     /// The field that finds a name (Ctrl+Shift+F), opening the sidebar if it is folded.
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if f32::from(window.viewport_size().width) < NARROW {
+        let w = f32::from(window.viewport_size().width);
+        if w < LEAST {
             return;
         }
-        if FOLDED.get() {
+        if railed(w) {
             self.toggle_rail(window, cx);
         }
         let input = match &self.find {
@@ -1167,13 +1195,13 @@ impl Sidebar {
     }
 
     /// The name and the window's buttons: Discord, light or dark, fold. Folded, only the way back
-    /// out; under `lg`, where it cannot open, the app's mark.
+    /// out; under [`LEAST`], where it cannot open, the app's mark.
     fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let fold_keys = Some("secondary-b");
         if self.rail {
-            let narrow = f32::from(window.viewport_size().width) < NARROW;
-            let top = if narrow {
+            let stuck = f32::from(window.viewport_size().width) < LEAST;
+            let top = if stuck {
                 icon("LogoMark").size(px(24.)).text_color(cx.theme().primary).into_any_element()
             } else {
                 Self::tool(
@@ -1955,14 +1983,20 @@ impl Render for Sidebar {
             list(self.list.clone(), cx.processor(|this, ix, window, cx| this.row(ix, window, cx)))
                 .size_full()
                 // On a narrow window the player bar's card spans the sidebar's foot (D72).
-                .pb(px(super::BAR_H));
+                .pb(px(super::foot(cx)));
         let foot =
             if self.now.0 { super::bar::under_card(0., width(window), window, cx) } else { 0. };
         let root = div().id("sidebar").size_full().bg(bg).border_color(border);
+        let library = self.list.clone();
         root.when(edge, |d| d.border_r_1())
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
             .child(
                 div()
-                    .size_full()
+                    .w_full()
+                    .flex_auto()
+                    .flex_shrink_0()
                     .p_3()
                     // The rail's 46 px cover ring needs more than its 39 px between 12 px sides.
                     .when(rail, |d| d.px_2())
@@ -1973,7 +2007,21 @@ impl Render for Sidebar {
                     .child(nav_items)
                     .child(self.import.clone())
                     .children(self.library_head(window, cx))
-                    .child(div().mt_1().flex_1().min_h_0().child(rows))
+                    .child(
+                        div()
+                            .mt_1()
+                            .flex_1()
+                            .min_h(px(ROWS_MIN))
+                            .on_scroll(move |ev: &ScrollEvent, window, cx| {
+                                let dy = ev.delta.pixel_delta(window.line_height()).y;
+                                let at = -library.scroll_px_offset_for_scrollbar().y;
+                                let max = library.max_offset_for_scrollbar().y;
+                                if keeps_wheel(dy.into(), at.into(), max.into()) {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(rows),
+                    )
                     // In the padding beside the rows, not over their ends.
                     .child(super::scrollbar::over(&self.list, if rail { -8. } else { -12. }, foot)),
             )
@@ -2046,11 +2094,26 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_shows_folded_or_under_lg() {
+    fn the_rail_shows_folded_or_in_a_narrow_window_not_opened() {
         assert!(!railed(1280.) && railed(1000.));
         assert_eq!(width_in(1280.), WIDE);
         FOLDED.set(true);
-        assert_eq!(width_in(1920.), RAIL);
+        assert_eq!((width_in(1920.), width_in(1000.)), (RAIL, RAIL));
+        // Opened in a narrow window: a laptop at 200%, whatever a wide window remembers.
+        NARROW_OPEN.set(true);
+        assert_eq!((width_in(768.), width_in(1023.)), (WIDE, WIDE));
+        assert_eq!((width_in(1024.), width_in(759.)), (RAIL, RAIL));
         FOLDED.set(false);
+        NARROW_OPEN.set(false);
+    }
+
+    #[test]
+    fn a_wheel_at_the_librarys_end_scrolls_the_sidebar() {
+        // In the middle the library keeps both ways; at an end only the way it can still go.
+        assert!(keeps_wheel(40., 100., 300.) && keeps_wheel(-40., 100., 300.));
+        assert!(!keeps_wheel(40., 0., 300.) && keeps_wheel(-40., 0., 300.));
+        assert!(keeps_wheel(40., 300., 300.) && !keeps_wheel(-40., 300., 300.));
+        // One that fits scrolls nothing itself.
+        assert!(!keeps_wheel(40., 0., 0.) && !keeps_wheel(-40., 0., 0.));
     }
 }

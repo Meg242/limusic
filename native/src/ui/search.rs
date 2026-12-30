@@ -1101,7 +1101,7 @@ impl Render for SearchPage {
             self.fold();
             self.layout();
         }
-        self.wide = window.viewport_size().width >= px(1024.);
+        self.wide = super::detail::clear_width(window, cx) >= 1024.;
         let (dur, ease) = (motion::normal(cx), motion::enter(cx));
         self.boxes = motion::follow("search-boxes", self.selecting, dur, ease, true, window, cx);
         if self.picked.fading() {
@@ -1160,7 +1160,7 @@ impl Render for SearchPage {
                     cx.processor(|this, ix, window, cx| this.row(ix, window, cx)),
                 )
                 .size_full()
-                .pb(px(super::BAR_H + select::BAR_ROOM * self.boxes)),
+                .pb(px(super::foot(cx) + select::BAR_ROOM * self.boxes)),
             )
             .child(
                 div()

@@ -30,6 +30,6 @@ for (const arg of process.argv.slice(2)) {
 		.join('');
 	const drawn = flip ? `<g transform="rotate(180 12 12)">${body}</g>` : body;
 	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="${-(nudge[name] ?? 0)} 0 24 24" fill="${fill ? 'currentColor' : 'none'}">${drawn}</svg>\n`;
-	const file = fill ? `${name}Fill` : flip ? `${name}Flip` : name;
+	const file = name === 'PlayListIcon' ? 'TrackPlaylistIcon' : fill ? `${name}Fill` : flip ? `${name}Flip` : name;
 	writeFileSync(new URL(`./assets/icons/${file}.svg`, import.meta.url), svg);
 }

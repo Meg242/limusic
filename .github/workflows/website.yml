@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.repository == 'SimoHypers/limusic'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
