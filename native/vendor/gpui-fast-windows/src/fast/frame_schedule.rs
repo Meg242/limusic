@@ -89,6 +89,10 @@ impl FrameRequest {
         self.wake.request();
     }
 
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
     pub(crate) fn take(&self) -> bool {
         self.pending.swap(false, Ordering::AcqRel)
     }
@@ -257,6 +261,21 @@ mod tests {
             assert!(!request.take());
             assert!(!*wake.pending.lock());
         }
+    }
+
+    #[test]
+    fn is_pending_reflects_request_lifecycle() {
+        let wake = Arc::new(FrameWake::default());
+        let request = FrameRequest::new(wake);
+        assert!(!request.is_pending());
+        request.request();
+        assert!(request.is_pending());
+        assert!(request.take());
+        assert!(!request.is_pending());
+        request.start();
+        assert!(request.is_pending());
+        assert!(request.take());
+        assert!(!request.is_pending());
     }
 
     #[test]

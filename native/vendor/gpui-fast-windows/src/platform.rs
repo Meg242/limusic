@@ -1,13 +1,14 @@
 // Modified by Longbridge for gpui-fast.
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
 };
 
@@ -40,10 +41,13 @@ use windows::{
 use crate::*;
 use gpui::*;
 
+const UNDISPATCHED_MONITOR: isize = isize::MIN;
+
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     fast_frame_request: Arc<crate::fast::frame_schedule::FrameRequest>,
+    last_dispatched_monitor: AtomicIsize,
 }
 
 impl TrackedWindow {
@@ -443,20 +447,30 @@ impl WindowsPlatform {
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
-                let vsync_provider = VSyncProvider::new();
                 let mut fast_worker = crate::fast::frame_schedule::Worker::new(
-                    fast_frame_wake,
+                    fast_frame_wake.clone(),
                     &directx_device.device,
                 );
+                let device_epoch = Arc::new(AtomicU64::new(0));
+                let mut monitor_waiters: HashMap<
+                    isize,
+                    (Arc<crate::fast::frame_schedule::FrameWake>, Arc<AtomicBool>),
+                > = HashMap::new();
+                let mut pending_monitors: SmallVec<[isize; 4]> = SmallVec::new();
+
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
                     if check_device_lost(&directx_device.device)
                         || invalidate_devices.fetch_and(false, Ordering::Acquire)
                     {
+                        // Retire all existing monitor waiters immediately so stale DXGI/D3DKMT
+                        // handles are released before/after recovery; active monitors respawn lazily.
+                        for (_, (mon_wake, waiter_stop)) in monitor_waiters.drain() {
+                            waiter_stop.store(true, Ordering::Release);
+                            mon_wake.request();
+                        }
                         if let Err(err) = handle_gpu_device_lost(
                             &mut directx_device,
                             platform_window.as_raw(),
@@ -469,39 +483,150 @@ impl WindowsPlatform {
                             &mut fast_worker,
                             &directx_device.device,
                         );
+                        device_epoch.fetch_add(1, Ordering::Release);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
-                    let Some(all_windows) = all_windows.upgrade() else {
+                    let Some(all_windows_arc) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        if !crate::fast::frame_schedule::take_request(
-                            hwnd.as_raw(),
-                            &hwnd.fast_frame_request,
-                        ) {
+                    pending_monitors.clear();
+                    for hwnd in all_windows_arc.read().iter() {
+                        if !hwnd.fast_frame_request.is_pending() {
+                            continue;
+                        }
+                        let mon = monitor_for_hwnd(hwnd.as_raw());
+                        hwnd.last_dispatched_monitor.store(mon, Ordering::Release);
+                        if !pending_monitors.contains(&mon) {
+                            pending_monitors.push(mon);
+                        }
+                    }
+                    for &mon in &pending_monitors {
+                        if !monitor_waiters.contains_key(&mon) {
+                            // Prune waiters for disconnected/invalid monitors so threads and
+                            // kernel handles never accumulate across monitor plug/unplug cycles.
+                            monitor_waiters.retain(|&existing_mon, (wake, waiter_stop)| {
+                                if existing_mon != 0 && !is_valid_monitor(existing_mon) {
+                                    waiter_stop.store(true, Ordering::Release);
+                                    wake.request();
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            let waiter = spawn_monitor_waiter(
+                                mon,
+                                stop.clone(),
+                                all_windows.clone(),
+                                device_epoch.clone(),
+                                fast_frame_wake.clone(),
+                            );
+                            monitor_waiters.insert(mon, waiter);
+                        }
+                        monitor_waiters[&mon].0.request();
+                    }
+                }
+
+                // Wake every per-monitor waiter so it observes stop and exits without join().
+                stop.store(true, Ordering::Release);
+                for (mon_wake, waiter_stop) in monitor_waiters.values() {
+                    waiter_stop.store(true, Ordering::Release);
+                    mon_wake.request();
+                }
+            })
+            .unwrap();
+    }
+}
+
+fn spawn_monitor_waiter(
+    mon: isize,
+    global_stop: Arc<AtomicBool>,
+    all_windows: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    device_epoch: Arc<AtomicU64>,
+    coordinator_wake: Arc<crate::fast::frame_schedule::FrameWake>,
+) -> (Arc<crate::fast::frame_schedule::FrameWake>, Arc<AtomicBool>) {
+    let mon_wake = Arc::new(crate::fast::frame_schedule::FrameWake::default());
+    let waiter_stop = Arc::new(AtomicBool::new(false));
+    let thread_wake = mon_wake.clone();
+    let thread_stop = waiter_stop.clone();
+    std::thread::Builder::new()
+        .name(format!("VSyncMonitor-{mon:x}"))
+        .spawn(move || {
+            let mut waiter = MonitorVSyncWaiter::new(mon);
+            while thread_wake.wait(&thread_stop, true) {
+                if global_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut any_on_mon = false;
+                let mut moved_pending = false;
+                {
+                    let Some(all_windows_arc) = all_windows.upgrade() else {
+                        break;
+                    };
+                    for hwnd in all_windows_arc.read().iter() {
+                        if !hwnd.fast_frame_request.is_pending() {
+                            continue;
+                        }
+                        if monitor_for_hwnd(hwnd.as_raw()) == mon {
+                            any_on_mon = true;
+                        } else if hwnd.last_dispatched_monitor.load(Ordering::Acquire) == mon {
+                            moved_pending = true;
+                        }
+                    }
+                }
+                if moved_pending {
+                    coordinator_wake.request();
+                }
+                if !any_on_mon {
+                    continue;
+                }
+
+                let signal_source = waiter.wait_for_monitor(device_epoch.load(Ordering::Acquire));
+                let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                if global_stop.load(Ordering::Acquire) || thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let Some(all_windows_arc) = all_windows.upgrade() else {
+                    break;
+                };
+                let mut post_moved_pending = false;
+                for hwnd in all_windows_arc.read().iter() {
+                    let raw = hwnd.as_raw();
+                    if monitor_for_hwnd(raw) == mon {
+                        if !crate::fast::frame_schedule::take_request(raw, &hwnd.fast_frame_request)
+                        {
                             continue;
                         }
                         unsafe {
                             if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
-                                {
+                                if IsWindowVisible(raw).as_bool() && !IsIconic(raw).as_bool() {
                                     hwnd.frame_signal.record(signal_at, signal_source);
                                 } else {
                                     // Hidden windows may not consume WM_PAINT until shown again.
                                     hwnd.frame_signal.take();
                                 }
                             }
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                            RedrawWindow(Some(raw), None, None, RDW_INVALIDATE)
                                 .ok()
                                 .log_err();
                             #[cfg(test)]
-                            crate::fast::native_tests::paint_invalidated(hwnd.as_raw());
+                            crate::fast::native_tests::paint_invalidated(raw);
                         }
+                    } else if hwnd.fast_frame_request.is_pending()
+                        && hwnd.last_dispatched_monitor.load(Ordering::Acquire) == mon
+                    {
+                        post_moved_pending = true;
                     }
                 }
-            })
-            .unwrap();
-    }
+                if post_moved_pending {
+                    coordinator_wake.request();
+                }
+            }
+        })
+        .unwrap();
+    (mon_wake, waiter_stop)
 }
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
@@ -771,6 +896,7 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             fast_frame_request: Arc::clone(&window.state.fast_frame_request),
+            last_dispatched_monitor: AtomicIsize::new(UNDISPATCHED_MONITOR),
         });
         crate::fast::frame_schedule::FrameRequest::start(&window.state.fast_frame_request);
 
