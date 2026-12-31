@@ -397,6 +397,8 @@ pub struct LyricsView {
     guessed: Option<(Arc<Lyrics>, Rc<Vec<Vec<LyricWord>>>)>,
     /// The line last right-clicked, for the menu's Copy line.
     menu_line: Rc<Cell<Option<usize>>>,
+    /// Paces the pulsing note on an instrumental break to ~60 fps.
+    note_pace: moves::Pace,
 }
 
 /// A run of words on a line being sung or just sung, drawn by [`sweep::run`] at the song's clock.
@@ -486,6 +488,7 @@ impl LyricsView {
             wake: None,
             guessed: None,
             menu_line: Rc::default(),
+            note_pace: moves::Pace::default(),
         }
     }
 
@@ -749,6 +752,7 @@ impl Render for LyricsView {
                 this.hands_off_until = Instant::now() + Duration::from_secs(3);
             }));
 
+        let mut note_pulsed = false;
         let body = match &lyrics {
             _ if loading => scroller
                 .gap_3()
@@ -954,7 +958,7 @@ impl Render for LyricsView {
                         // break plays.
                         let since = is_active.then(|| ms - line.time_ms.unwrap_or(0) as f64);
                         if since.is_some() && playing && !still {
-                            window.request_animation_frame();
+                            note_pulsed = true;
                         }
                         col = col.child(
                             div()
@@ -1126,6 +1130,12 @@ impl Render for LyricsView {
                 }))
                 .into_any_element(),
         };
+
+        if note_pulsed {
+            self.note_pace.request(window, cx);
+        } else {
+            self.note_pace.cancel();
+        }
 
         // Its own view: the lyrics redraw every frame of a sweep, the footer only when it changes.
         let footer = (has_song && !loading && !self.bare).then(|| {
@@ -1339,7 +1349,7 @@ impl Render for CoverLyric {
             // a song without lyrics nor lyrics still loading.
             Some(_) => {
                 if playing && !ink.still {
-                    window.request_animation_frame();
+                    self.clock.pace(window, cx);
                 }
                 let since = ms - line.and_then(|l| l.time_ms).unwrap_or(0) as f64;
                 Some(sweep::note(size * 1.1, ink.lit, 1., Some(since), &ink).into_any_element())
