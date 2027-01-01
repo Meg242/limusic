@@ -1,8 +1,10 @@
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::HMODULE,
+    Foundation::{HMODULE, LUID},
     Graphics::{
         Direct3D::{
             D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
@@ -15,11 +17,60 @@ use windows::Win32::{
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1,
+            IDXGIFactory6,
         },
+        Gdi::HMONITOR,
     },
 };
 use windows::core::Interface;
+
+/// LIMUSIC: optional explicit GPU preference override (`low`, `high`, `default`).
+/// When unset, we match the DXGI adapter physically driving the window's monitor,
+/// falling back to `DXGI_GPU_PREFERENCE_MINIMUM_POWER` before any window is shown
+/// so hybrid laptops never wake a sleeping discrete GPU in the tray or copy across
+/// adapters on the integrated panel.
+pub(crate) fn gpu_pref_override() -> Option<&'static str> {
+    static PREF: OnceLock<Option<String>> = OnceLock::new();
+    PREF.get_or_init(|| {
+        std::env::var("LIMUSIC_GPU_PREF")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "low" | "high" | "default"))
+    })
+    .as_deref()
+}
+
+#[inline]
+pub(crate) fn luid_eq(a: LUID, b: LUID) -> bool {
+    a.LowPart == b.LowPart && a.HighPart == b.HighPart
+}
+
+/// Returns the adapter LUID that physically drives `monitor`, if any DXGI output matches.
+pub(crate) fn adapter_luid_for_monitor(
+    dxgi_factory: &IDXGIFactory6,
+    monitor: HMONITOR,
+) -> Option<LUID> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    for adapter_index in 0.. {
+        let Ok(adapter) = (unsafe { dxgi_factory.EnumAdapters1(adapter_index) }) else {
+            break;
+        };
+        for output_index in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else {
+                break;
+            };
+            if let Ok(desc) = unsafe { output.GetDesc() }
+                && desc.Monitor == monitor
+            {
+                return unsafe { adapter.GetDesc1() }.ok().map(|d| d.AdapterLuid);
+            }
+        }
+    }
+    None
+}
 
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
@@ -44,12 +95,13 @@ pub(crate) struct DirectXDevices {
 }
 
 impl DirectXDevices {
-    pub(crate) fn new() -> Result<Self> {
+    pub(crate) fn new_for_monitor(preferred_monitor: Option<HMONITOR>) -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
         let (adapter, device, device_context, feature_level) =
-            get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+            get_adapter(&dxgi_factory, debug_layer_available, preferred_monitor)
+                .context("Getting DXGI adapter")?;
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
                 log::info!("Created device with Direct3D 11.1 feature level.")
@@ -69,6 +121,12 @@ impl DirectXDevices {
             device,
             device_context,
         })
+    }
+
+    pub(crate) fn adapter_luid(&self) -> Option<LUID> {
+        unsafe { self.adapter.GetDesc1() }
+            .ok()
+            .map(|d| d.AdapterLuid)
     }
 }
 
@@ -102,37 +160,96 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
     unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
 }
 
+fn try_create_for_adapter(
+    adapter: IDXGIAdapter1,
+    debug_layer_available: bool,
+    reason: &str,
+) -> Option<(
+    IDXGIAdapter1,
+    ID3D11Device,
+    ID3D11DeviceContext,
+    D3D_FEATURE_LEVEL,
+)> {
+    let gpu_name = unsafe { adapter.GetDesc1() }
+        .ok()
+        .map(|desc| {
+            String::from_utf16_lossy(&desc.Description)
+                .trim_matches(char::from(0))
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let mut feature_level = D3D_FEATURE_LEVEL::default();
+    let device = get_device(
+        &adapter,
+        Some(&mut context),
+        Some(&mut feature_level),
+        debug_layer_available,
+    )
+    .log_err()?;
+    log::info!("Using GPU ({reason}): {gpu_name}");
+    Some((adapter, device, context.unwrap(), feature_level))
+}
+
 #[inline]
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
     debug_layer_available: bool,
+    preferred_monitor: Option<HMONITOR>,
 ) -> Result<(
     IDXGIAdapter1,
     ID3D11Device,
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
 )> {
+    let pref_override = gpu_pref_override();
+
+    // 1. Auto mode with a target monitor: match the adapter physically driving
+    // that monitor so DWM avoids cross-adapter hybrid GPU copies.
+    if pref_override.is_none()
+        && let Some(monitor) = preferred_monitor.filter(|m| !m.is_invalid())
+        && let Some(target_luid) = adapter_luid_for_monitor(dxgi_factory, monitor)
+    {
+        for adapter_index in 0.. {
+            let Ok(adapter) = (unsafe { dxgi_factory.EnumAdapters1(adapter_index) }) else {
+                break;
+            };
+            if let Ok(desc) = unsafe { adapter.GetDesc1() }
+                && luid_eq(desc.AdapterLuid, target_luid)
+                && let Some(created) =
+                    try_create_for_adapter(adapter, debug_layer_available, "monitor-matched")
+            {
+                return Ok(created);
+            }
+        }
+    }
+
+    // 2. Explicit preference override, or default minimum-power before any window
+    // opens (keeps discrete GPUs asleep while running minimized in the tray).
+    let dxgi_pref = match pref_override {
+        Some("high") => Some((DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, "high-perf")),
+        Some("low") => Some((DXGI_GPU_PREFERENCE_MINIMUM_POWER, "min-power")),
+        Some("default") => None,
+        _ => Some((DXGI_GPU_PREFERENCE_MINIMUM_POWER, "min-power")),
+    };
+    if let Some((pref, label)) = dxgi_pref {
+        for adapter_index in 0.. {
+            let Ok(adapter) =
+                (unsafe { dxgi_factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(adapter_index, pref) })
+            else {
+                break;
+            };
+            if let Some(created) = try_create_for_adapter(adapter, debug_layer_available, label) {
+                return Ok(created);
+            }
+        }
+    }
+
+    // 3. Legacy fallback: EnumAdapters(0..).
     for adapter_index in 0.. {
         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            let gpu_name = String::from_utf16_lossy(&desc.Description)
-                .trim_matches(char::from(0))
-                .to_string();
-            log::info!("Using GPU: {}", gpu_name);
-        }
-        // Check to see whether the adapter supports Direct3D 11 and create
-        // the device if it does.
-        let mut context: Option<ID3D11DeviceContext> = None;
-        let mut feature_level = D3D_FEATURE_LEVEL::default();
-        if let Some(device) = get_device(
-            &adapter,
-            Some(&mut context),
-            Some(&mut feature_level),
-            debug_layer_available,
-        )
-        .log_err()
-        {
-            return Ok((adapter, device, context.unwrap(), feature_level));
+        if let Some(created) = try_create_for_adapter(adapter, debug_layer_available, "default") {
+            return Ok(created);
         }
     }
 

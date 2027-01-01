@@ -201,6 +201,9 @@ impl WindowsWindowInner {
                 self.set_display(WindowsDisplay::new(
                     WindowsDisplay::display_id_for_monitor(monitor),
                 )?);
+                if self.state.move_loop.get().is_none() {
+                    self.maybe_switch_gpu_for_monitor(handle);
+                }
             }
         }
         // LIMUSIC: a move inside a drag is reported once, when the drag ends (`move_loop`).
@@ -310,8 +313,53 @@ impl WindowsWindowInner {
         }
         if self.state.move_loop.take() == Some(true) {
             self.report_moved();
+            self.maybe_switch_gpu_for_monitor(handle);
         }
         None
+    }
+
+    /// LIMUSIC: if a normal window lands on a monitor physically driven by a
+    /// different DXGI GPU adapter (hybrid Optimus/AMD laptops), trigger the
+    /// existing device-recovery hot-swap to that monitor's adapter so DWM avoids
+    /// per-frame cross-adapter copies.
+    fn maybe_switch_gpu_for_monitor(&self, handle: HWND) {
+        if !self.is_normal_window || crate::gpu_pref_override().is_some() {
+            return;
+        }
+        // Ignore transient WM_MOVE/WM_SIZE fired before SetWindowPlacement shows
+        // the window (CreateWindowExW starts hidden at CW_USEDEFAULT on primary).
+        if !unsafe { IsWindowVisible(handle).as_bool() } {
+            return;
+        }
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        if monitor.is_invalid() {
+            return;
+        }
+        let raw = monitor.0 as isize;
+        if self.state.last_gpu_monitor.get() == raw {
+            return;
+        }
+        self.state.last_gpu_monitor.set(raw);
+        let (current_luid, dxgi_factory) = {
+            let renderer = self.state.renderer.borrow();
+            (renderer.adapter_luid(), renderer.dxgi_factory())
+        };
+        let (Some(cur), Some(factory)) = (current_luid, dxgi_factory) else {
+            return;
+        };
+        let Some(target) = crate::adapter_luid_for_monitor(&factory, monitor) else {
+            return;
+        };
+        if !crate::luid_eq(cur, target) {
+            log::info!("Window landed on a monitor driven by a different GPU; switching DirectX adapter.");
+            self.state
+                .preferred_monitor
+                .store(raw, std::sync::atomic::Ordering::Release);
+            self.state
+                .invalidate_devices
+                .store(true, std::sync::atomic::Ordering::Release);
+            crate::fast::frame_schedule::frame_wake(&self.state.draw_coordinator).request();
+        }
     }
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
@@ -902,6 +950,9 @@ impl WindowsWindowInner {
         self.state
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
+        if self.state.move_loop.get().is_none() {
+            self.maybe_switch_gpu_for_monitor(handle);
+        }
 
         if is_maximized {
             // Get the monitor and its work area at the new DPI
@@ -968,6 +1019,7 @@ impl WindowsWindowInner {
         }
         let new_display = WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(new_monitor))?;
         self.set_display(new_display);
+        self.maybe_switch_gpu_for_monitor(handle);
         Some(0)
     }
 

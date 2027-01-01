@@ -91,6 +91,10 @@ pub struct WindowsWindowState {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     pub invalidate_devices: Arc<AtomicBool>,
+    /// Shared target monitor handle for monitor-matched GPU adapter switching.
+    pub preferred_monitor: Arc<std::sync::atomic::AtomicIsize>,
+    /// Last monitor checked for adapter matching (prevents repeat triggers).
+    pub last_gpu_monitor: Cell<isize>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
@@ -115,6 +119,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) is_movable: bool,
     pub(crate) is_resizable: bool,
     pub(crate) is_minimizable: bool,
+    pub(crate) is_normal_window: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -134,6 +139,7 @@ impl WindowsWindowState {
         appearance: WindowAppearance,
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
+        preferred_monitor: Arc<std::sync::atomic::AtomicIsize>,
         draw_coordinator: Rc<DrawCoordinator>,
     ) -> Result<Self> {
         let scale_factor = {
@@ -204,6 +210,8 @@ impl WindowsWindowState {
             initial_placement: Cell::new(initial_placement),
             hwnd,
             invalidate_devices,
+            preferred_monitor,
+            last_gpu_monitor: Cell::new(0),
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
@@ -298,6 +306,7 @@ impl WindowsWindowInner {
             context.appearance,
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
+            context.preferred_monitor.clone(),
             context.draw_coordinator.clone(),
         )?;
 
@@ -311,6 +320,7 @@ impl WindowsWindowInner {
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
+            is_normal_window: context.is_normal_window,
             executor: context.executor.clone(),
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.clone(),
@@ -449,7 +459,9 @@ struct WindowCreateContext {
     disable_direct_composition: bool,
     directx_devices: DirectXDevices,
     invalidate_devices: Arc<AtomicBool>,
+    preferred_monitor: Arc<std::sync::atomic::AtomicIsize>,
     draw_coordinator: Rc<DrawCoordinator>,
+    is_normal_window: bool,
     parent_hwnd: Option<HWND>,
 }
 
@@ -477,6 +489,7 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
             invalidate_devices,
+            preferred_monitor,
             draw_coordinator,
         } = creation_info;
         register_window_class(icon);
@@ -562,7 +575,9 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
             invalidate_devices,
+            preferred_monitor,
             draw_coordinator,
+            is_normal_window: params.kind == WindowKind::Normal,
             parent_hwnd,
         };
         let creation_result = unsafe {

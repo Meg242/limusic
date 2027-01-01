@@ -74,6 +74,9 @@ pub struct WindowsPlatform {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     invalidate_devices: Arc<AtomicBool>,
+    /// LIMUSIC: target `HMONITOR` (as `isize`, 0 = none) whose owning GPU adapter
+    /// `DirectXDevices` should match when opening or moving a window across monitors.
+    preferred_monitor: Arc<AtomicIsize>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -290,6 +293,7 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
+            preferred_monitor: Arc::new(AtomicIsize::new(0)),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
         })
@@ -322,6 +326,7 @@ impl WindowsPlatform {
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
+            preferred_monitor: self.preferred_monitor.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         }
     }
@@ -416,7 +421,9 @@ impl WindowsPlatform {
 
     /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let raw = self.preferred_monitor.load(Ordering::Acquire);
+        let mon = (raw != 0).then_some(HMONITOR(raw as *mut _));
+        let devices = DirectXDevices::new_for_monitor(mon).context("Creating DirectX devices")?;
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();
         Ok(())
@@ -441,6 +448,7 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let invalidate_devices = self.invalidate_devices.clone();
+        let preferred_monitor = self.preferred_monitor.clone();
         let fast_frame_wake =
             crate::fast::frame_schedule::frame_wake(&self.inner.state.draw_coordinator);
 
@@ -462,20 +470,24 @@ impl WindowsPlatform {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if check_device_lost(&directx_device.device)
-                        || invalidate_devices.fetch_and(false, Ordering::Acquire)
-                    {
+                    let hardware_lost = check_device_lost(&directx_device.device);
+                    let requested = invalidate_devices.fetch_and(false, Ordering::Acquire);
+                    if hardware_lost || requested {
                         // Retire all existing monitor waiters immediately so stale DXGI/D3DKMT
                         // handles are released before/after recovery; active monitors respawn lazily.
                         for (_, (mon_wake, waiter_stop)) in monitor_waiters.drain() {
                             waiter_stop.store(true, Ordering::Release);
                             mon_wake.request();
                         }
+                        let raw_mon = preferred_monitor.load(Ordering::Acquire);
+                        let target_mon = (raw_mon != 0).then_some(HMONITOR(raw_mon as *mut _));
                         if let Err(err) = handle_gpu_device_lost(
                             &mut directx_device,
                             platform_window.as_raw(),
                             validation_number,
                             &all_windows,
+                            target_mon,
+                            hardware_lost,
                         ) {
                             crate::fast::device_recovery::recovery_failed(err);
                         }
@@ -889,6 +901,38 @@ impl Platform for WindowsPlatform {
     ) -> Result<Box<dyn PlatformWindow>> {
         if !self.is_windowed() {
             return Err(anyhow!("cannot open windows while headless"));
+        }
+        // LIMUSIC: when opening the first normal window, match the GPU adapter
+        // physically driving its target monitor before creating swap chains so
+        // DWM never does cross-adapter copies on hybrid laptops.
+        if options.kind == WindowKind::Normal
+            && crate::gpu_pref_override().is_none()
+            && self.raw_window_handles.read().is_empty()
+        {
+            let target_mon = options
+                .display_id
+                .and_then(WindowsDisplay::new)
+                .or_else(WindowsDisplay::primary_monitor)
+                .map(|d| d.handle);
+            if let Some(mon) = target_mon {
+                self.preferred_monitor.store(mon.0 as isize, Ordering::Release);
+                let needs_switch = {
+                    let guard = self.inner.state.directx_devices.borrow();
+                    guard.as_ref().is_some_and(|devices| {
+                        match (
+                            devices.adapter_luid(),
+                            crate::adapter_luid_for_monitor(&devices.dxgi_factory, mon),
+                        ) {
+                            (Some(cur), Some(target)) => !crate::luid_eq(cur, target),
+                            _ => false,
+                        }
+                    })
+                };
+                if needs_switch {
+                    self.detach_gpu();
+                    self.attach_gpu()?;
+                }
+            }
         }
         let window = WindowsWindow::new(handle, options, self.generate_creation_info())?;
         let handle = window.get_raw_handle();
@@ -1632,6 +1676,7 @@ pub(crate) struct WindowCreationInfo {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     pub(crate) invalidate_devices: Arc<AtomicBool>,
+    pub(crate) preferred_monitor: Arc<AtomicIsize>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1912,15 +1957,20 @@ fn handle_gpu_device_lost(
     platform_window: HWND,
     validation_number: usize,
     all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    preferred_monitor: Option<HMONITOR>,
+    hardware_lost: bool,
 ) -> Result<()> {
     #[cfg(test)]
     crate::fast::native_tests::recovery_started();
-    // Here we wait a bit to ensure the system has time to recover from the device lost state.
-    // If we don't wait, the final drawing result will be blank.
-    std::thread::sleep(std::time::Duration::from_millis(350));
+    // On an actual GPU driver reset/TDR, wait briefly for the driver to finish
+    // resetting; on an intentional monitor-adapter switch, recreate immediately.
+    if hardware_lost {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
 
     *directx_devices = try_to_recover_from_device_lost(|| {
-        DirectXDevices::new().context("Failed to recreate new DirectX devices after device lost")
+        DirectXDevices::new_for_monitor(preferred_monitor)
+            .context("Failed to recreate new DirectX devices after device lost")
     })?;
     log::info!("DirectX devices successfully recreated.");
 
@@ -1947,7 +1997,11 @@ fn handle_gpu_device_lost(
                 );
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(if hardware_lost {
+            200
+        } else {
+            30
+        }));
         for window in all_windows.read().iter() {
             unsafe {
                 SendMessageW(

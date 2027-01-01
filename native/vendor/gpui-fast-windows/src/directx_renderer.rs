@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT, S_OK},
+        Foundation::{HWND, LUID, RECT, S_OK},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -228,6 +228,17 @@ impl DirectXRenderer {
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    pub(crate) fn adapter_luid(&self) -> Option<LUID> {
+        let devices = self.devices.as_ref()?;
+        unsafe { devices.adapter.GetDesc1() }
+            .ok()
+            .map(|d| d.AdapterLuid)
+    }
+
+    pub(crate) fn dxgi_factory(&self) -> Option<IDXGIFactory6> {
+        self.devices.as_ref().map(|d| d.dxgi_factory.clone())
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
