@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, point, prelude::*, px, relative, AnyElement, AnyView, App, Context, ElementId, Entity,
-    ExternalPaths, FontWeight, Global, Hsla, MouseButton, Rgba, ScrollEvent, ScrollHandle, Task,
-    Window,
+    ExternalPaths, FontWeight, Global, Hsla, MouseButton, Rgba, ScrollEvent, ScrollHandle,
+    SharedString, Task, Window,
 };
 use gpui_base::{Easing, Interpolate, Transition};
 use gpui_component::menu::ContextMenuExt as _;
@@ -364,6 +364,29 @@ impl Glide {
 /// Another layout places the line again with a jump.
 type Placed = (String, bool, bool, bool, bool, bool, u32, u32, u32);
 
+/// What the lines' heights came from. While it holds, a line out of sight is an empty box of the
+/// height it had; when any of it changes, every line is built once to be measured again.
+struct Measured {
+    lyrics: Arc<Lyrics>,
+    placed: Placed,
+    font: SharedString,
+    /// The line's text size, the rem size, the screen's scale and the window's size.
+    sizes: [f32; 5],
+}
+
+impl Measured {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.lyrics, &other.lyrics)
+            && (&self.placed, &self.font, self.sizes) == (&other.placed, &other.font, other.sizes)
+    }
+}
+
+/// Whether a line drawn from `top` down `h` can show in a view `view_h` tall. `room`: how far
+/// outside its box a line paints (a halo, a word that hops).
+fn in_sight(top: f32, h: f32, view_h: f32, room: f32) -> bool {
+    top + h > -room && top < view_h + room
+}
+
 pub struct LyricsView {
     state: Arc<AppState>,
     playback: Entity<Playback>,
@@ -377,6 +400,7 @@ pub struct LyricsView {
     /// What the last frame laid out: until it is these lyrics, a line's bounds are another
     /// layout's (the loading skeleton's), and aiming at them would miss.
     laid_out: Option<Placed>,
+    measured: Option<Measured>,
     glides: Vec<Glide>,
     scroll_ease: Easing,
     /// The user scrolled: the view stays where they put it until then.
@@ -481,6 +505,7 @@ impl LyricsView {
             scrolled: None,
             placed_for: None,
             laid_out: None,
+            measured: None,
             glides: Vec::new(),
             // `SCROLL_EASE`: a slow start, a quick middle, a long settle.
             scroll_ease: Easing::cubic_bezier(0.86, 0., 0.2, 1.).expect("a valid curve"),
@@ -874,7 +899,7 @@ impl Render for LyricsView {
                 let (fade_word, fade_guess) = (fade_for(fill, false, cx), fade_for(fill, true, cx));
                 let geom = self.geometry(n).filter(|_| self.laid_out.as_ref() == Some(&key));
                 self.follow(key.clone(), scroll_to, geom.as_deref(), window, cx);
-                self.laid_out = Some(key);
+                self.laid_out = Some(key.clone());
                 let dy = self.offsets(geom.as_deref(), n);
                 if !self.glides.is_empty() {
                     needs_pace = true;
@@ -911,11 +936,46 @@ impl Render for LyricsView {
                 } else {
                     20.
                 } * prefs.size;
+                let window_size = window.viewport_size();
+                let measured = Measured {
+                    lyrics: ly.clone(),
+                    placed: key,
+                    font: theme::heading(),
+                    sizes: [
+                        fs,
+                        f32::from(window.rem_size()),
+                        window.scale_factor(),
+                        f32::from(window_size.width),
+                        f32::from(window_size.height),
+                    ],
+                };
+                // Only the lines in sight are built: a glide draws every frame, and building a long
+                // song whole each time cost more than the rest of the frame. The offset is clamped
+                // as the layout will, for a wheel step past the end.
+                let rows =
+                    geom.filter(|_| self.measured.as_ref().is_some_and(|m| m.same(&measured)));
+                self.measured = Some(measured);
+                let lowest = -f32::from(self.scroll.max_offset().y);
+                let offset = f32::from(self.scroll.offset().y).clamp(lowest.min(0.), 0.);
                 let mut lines = Vec::with_capacity(n + 1);
                 let mut used = Vec::new();
                 for (ix, line) in ly.lines.iter().enumerate() {
                     let i = ix as isize;
                     let is_active = i == active || i == lingering;
+                    // The line being sung grows to full size and takes its colour and opacity,
+                    // over 500 ms; lit under the pointer the same way. Automatic line-on eases
+                    // ride `note_pace` (60/72 fps) while pointer hover keeps native refresh rate.
+                    // Followed out of sight too, so a line never comes back mid-ease.
+                    let (on, on_anim) = self.sample_line_on(ix, is_active, now, &line_curve, still);
+                    if let Some(&(top, h)) = rows.as_deref().and_then(|r| r.get(ix)) {
+                        // The window's height, not the view's from the last frame: the view can have
+                        // grown since, and is never taller.
+                        let view_h = f32::from(window_size.height);
+                        if !in_sight(top + offset + dy[ix], h, view_h, 2. * fs) {
+                            lines.push(div().w_full().flex_none().h(px(h)));
+                            continue;
+                        }
+                    }
                     // A held note's halo stays a line longer than the sweep, so the note it ends a
                     // line on lets go of its glow after the next line has started.
                     let glow = is_active || i == active - 1;
@@ -935,10 +995,6 @@ impl Render for LyricsView {
                     let rom_all = line.romanized_words.as_deref().unwrap_or_default();
                     let rom_words: Vec<&LyricWord> = rom_all.iter().collect();
                     let id = ElementId::from(("line", ix));
-                    // The line being sung grows to full size and takes its colour and opacity,
-                    // over 500 ms; lit under the pointer the same way. Automatic line-on eases
-                    // ride `note_pace` (60/72 fps) while pointer hover keeps native refresh rate.
-                    let (on, on_anim) = self.sample_line_on(ix, is_active, now, &line_curve, still);
                     if on_anim {
                         needs_pace = true;
                     }
@@ -1484,6 +1540,33 @@ mod tests {
         mine.save(&db);
         assert_eq!(Prefs::load(&db), mine);
         assert_eq!(mine.plain(), Prefs { romanized: true, ..Prefs::default() });
+    }
+
+    /// A line is left out only when none of it, nor what it paints around itself, can show.
+    #[test]
+    fn only_lines_out_of_sight_are_left_out() {
+        let seen = |top| in_sight(top, 50., 600., 40.);
+        assert!(seen(0.) && seen(300.) && seen(599.), "in the view");
+        assert!(seen(-49.) && seen(-89.) && seen(639.), "partly in it, or its glow is");
+        assert!(!seen(-90.) && !seen(640.), "clear of it");
+    }
+
+    /// Heights kept from another lyric or another layout would put every line below in the wrong
+    /// place: the same song can get other lyrics (a better source), with the same key.
+    #[test]
+    fn heights_are_kept_only_for_what_they_were_measured_on() {
+        let ly = Arc::new(Lyrics::default());
+        let make = |lyrics: &Arc<Lyrics>, width, fs| Measured {
+            lyrics: lyrics.clone(),
+            placed: ("id".into(), false, false, false, true, false, 100, width, 400),
+            font: "Inter".into(),
+            sizes: [fs, 16., 1.25, 900., 600.],
+        };
+        let was = make(&ly, 300, 20.);
+        assert!(was.same(&make(&ly, 300, 20.)));
+        assert!(!was.same(&make(&Arc::new(Lyrics::default()), 300, 20.)), "another source");
+        assert!(!was.same(&make(&ly, 301, 20.)), "another width");
+        assert!(!was.same(&make(&ly, 300, 26.)), "another text size");
     }
 
     /// Lines 48 px apart, glides started one after another as fast lines come: at every moment

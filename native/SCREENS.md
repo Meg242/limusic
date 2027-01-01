@@ -816,6 +816,11 @@ The PR says what was written down; "nothing new" is a valid answer only when it 
   span's start: nothing else draws it then. Background vocals that start after their line sat
   unlit until the next line (`moves::Clock`, 2026-12-20). `Clock` also sleeps between the words of a
   line; its `stale` on each tick catches a seek.
+- **A frame clock wakes its view with `cx.notify(id)`, never `weak.update(cx, |_, cx| cx.notify())`.** gpui-fast
+  counts an updated entity as changed for every view that read it, so each frame of a sung word built the whole
+  lyric again. Anything scrolled by hand-built rows also leaves out the ones out of sight, as empty boxes of their
+  measured height, and measures again when what sets the height changes (`lyrics::Measured`): together the lyrics'
+  frames took 40 to 50% less of the UI thread (2027-01-01).
 - **Shift turns the wheel into a sideways scroll in GPUI's Windows, X11 and Wayland backends:**
   the travel arrives in `delta.x` and `delta.y` is 0, so a wheel handler that reads only `y` does
   nothing while Shift is held. AppKit keeps it vertical. Read the axis the travel is on, as

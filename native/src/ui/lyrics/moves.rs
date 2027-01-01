@@ -7,7 +7,7 @@ use std::f32::consts::PI;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Task, WeakEntity, Window};
+use gpui::{Context, EntityId, Task, Window};
 use limusic_core::lyrics::LyricWord;
 
 /// Minimum target rate for paced lyric redraws (~60 fps). We pick the largest integer vsync
@@ -180,7 +180,7 @@ impl Pace {
         self.cancel();
         let expected = self.gen.get();
         let deadline = Instant::now() + sweep_gap(window.refresh_interval(cx));
-        wait_frame(window, cx.weak_entity(), self.gen.clone(), expected, deadline);
+        wait_frame(window, cx.entity_id(), self.gen.clone(), expected, deadline);
     }
 }
 
@@ -190,9 +190,12 @@ impl Drop for Pace {
     }
 }
 
-fn wait_frame<V: 'static>(
+/// Notifies `view` by its id, as `request_animation_frame` does, and never through `update`: an
+/// updated entity counts as changed for every view that read it, so each frame of a [`super::Run`]
+/// built the whole lyric again.
+fn wait_frame(
     window: &mut Window,
-    weak: WeakEntity<V>,
+    view: EntityId,
     gen: Rc<Cell<u64>>,
     expected: u64,
     deadline: Instant,
@@ -202,9 +205,9 @@ fn wait_frame<V: 'static>(
             return;
         }
         if Instant::now() >= deadline {
-            let _ = weak.update(cx, |_, cx| cx.notify());
+            cx.notify(view);
         } else {
-            wait_frame(window, weak, gen, expected, deadline);
+            wait_frame(window, view, gen, expected, deadline);
         }
     });
 }
