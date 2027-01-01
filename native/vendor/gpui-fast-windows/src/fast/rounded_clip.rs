@@ -69,10 +69,10 @@ pub(crate) struct Masks {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
-struct Clip {
-    bounds: [f32; 4],
-    horizontal: [f32; 4],
-    vertical: [f32; 4],
+pub(crate) struct Clip {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) horizontal: [f32; 4],
+    pub(crate) vertical: [f32; 4],
 }
 
 #[repr(C, align(16))]
@@ -286,6 +286,44 @@ pub(crate) fn sync(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
     masks.bound_clips.clear();
     masks.bound_clips.extend_from_slice(&masks.clips);
     Ok(())
+}
+
+/// Extracts the analytic rounded clip geometry and child scene for `group`.
+pub(crate) fn clip_from_group<'a>(
+    group: &'a LayerFrame,
+    sprite: &gpui::PolychromeSprite,
+) -> Option<(Clip, &'a Scene)> {
+    let child = group.content.scene()?;
+    let radii = child
+        .layers
+        .frames
+        .iter()
+        .find(|frame| frame.key.0 == u32::MAX)?
+        .background;
+    let b = sprite.bounds;
+    let r = sprite.corner_radii;
+    let clip = Clip {
+        bounds: [b.origin.x.0, b.origin.y.0, b.right().0, b.bottom().0],
+        horizontal: [
+            r.top_left.0,
+            r.top_right.0,
+            r.bottom_right.0,
+            r.bottom_left.0,
+        ],
+        vertical: [radii.r, radii.g, radii.b, radii.a],
+    };
+    Some((clip, child))
+}
+
+pub(crate) fn push_clip(target: &Target<'_>, masks: &mut Masks, clip: Clip) -> Result<()> {
+    masks.for_device(target.device);
+    masks.clips.push(clip);
+    sync(target, masks)
+}
+
+pub(crate) fn pop_clip(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
+    masks.clips.pop();
+    sync(target, masks)
 }
 
 /// Ensures `b2`/`t15` are unbound on a fresh scene draw (before any clips run).

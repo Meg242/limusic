@@ -1407,3 +1407,45 @@ fn rounded_clip_inline_and_fallback_partial_damage_match_full_render() {
     assert_eq!(pixel(&deep_pixels, 64, 0, 0), [255, 255, 255, 255]);
     assert_eq!(pixel(&deep_pixels, 64, 32, 32), [0, 0, 0, 255]);
 }
+
+#[test]
+fn partial_damage_multi_rect_culling_matches_full_render() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no Direct3D 11 device");
+        return;
+    };
+    let extent = device_size(512, 512);
+    let bg = Hsla::from(rgba(0x0b0e14ff));
+
+    let make = |top_left_color: Rgba, bottom_right_color: Rgba| {
+        let mut root = Scene::default();
+        root.insert_primitive(quad(sp(0., 0., 512., 512.), bg));
+        // Untouched rounded-clip card in the middle (must be completely culled out of partial draw).
+        let mut card_leaf = Scene::default();
+        card_leaf.insert_primitive(quad(sp(180., 180., 120., 120.), Hsla::from(rgba(0x4466aaff))));
+        let mut card = wrap_rounded_clip(card_leaf, sp(180., 180., 120., 120.), 24., 0);
+        let frame = card.layers.frames.pop().unwrap();
+        let sprite = card.polychrome_sprites.pop().unwrap();
+        root.layers.frames.push(frame);
+        root.insert_primitive(sprite);
+
+        // Two far-apart elements that change simultaneously -> 2 disjoint dirty rects.
+        root.insert_primitive(quad(sp(12., 12., 40., 40.), Hsla::from(top_left_color)));
+        root.insert_primitive(quad(sp(440., 440., 48., 48.), Hsla::from(bottom_right_color)));
+        root.finish();
+        root
+    };
+
+    let scene_a = make(rgba(0xee3355ff), rgba(0x22bb77ff));
+    let scene_b = make(rgba(0xffcc22ff), rgba(0x9944ffff));
+    let (plan, partial_pixels) =
+        harness.render_partial_after(&scene_a, &scene_b, extent, rgba(0xffffffff));
+    match &plan {
+        DamagePlan::Partial(rects) => {
+            assert_eq!(rects.len(), 2, "expected 2 disjoint dirty rects, got {rects:?}");
+        }
+        other => panic!("expected multi-rect partial plan, got {other:?}"),
+    }
+    let full_pixels = harness.render(&scene_b, extent, rgba(0xffffffff));
+    assert_same_pixels(&partial_pixels, &full_pixels, 512);
+}

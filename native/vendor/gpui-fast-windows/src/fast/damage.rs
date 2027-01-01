@@ -34,7 +34,7 @@ const MAX_DIRTY_RECTS: usize = 4;
 const FULL_FALLBACK_PCT: u64 = 80;
 /// 1-pixel AA margin around clipped primitive bounds so fractional edges never
 /// leave stale fringe pixels in an adjacent tile.
-const AA_MARGIN: f32 = 1.0;
+pub(crate) const AA_MARGIN: f32 = 1.0;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum DamagePlan {
@@ -179,7 +179,7 @@ impl DamageTracker {
     }
 }
 
-fn has_unsupported_features(scene: &Scene) -> bool {
+pub(crate) fn has_unsupported_features(scene: &Scene) -> bool {
     if !scene.paths.is_empty() || !scene.surfaces.is_empty() {
         return true;
     }
@@ -196,11 +196,11 @@ fn has_unsupported_features(scene: &Scene) -> bool {
     false
 }
 
-struct HashCtx {
-    width: f32,
-    height: f32,
-    cols: usize,
-    rows: usize,
+pub(crate) struct HashCtx {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
 }
 
 fn hash_scene(
@@ -296,16 +296,8 @@ fn hash_scene(
                         for sp in &scene.polychrome_sprites[range] {
                             let child_clip_hash =
                                 hash_rounded_clip(clip_hash, sp.bounds, sp.corner_radii, radii_bg);
-                            let sb = [
-                                sp.bounds.origin.x.0,
-                                sp.bounds.origin.y.0,
-                                sp.bounds.right().0,
-                                sp.bounds.bottom().0,
-                            ];
-                            let next_clip = match clip_bounds {
-                                Some(cb) => intersect_f32(cb, sb),
-                                None => Some(sb),
-                            };
+                            let next_clip =
+                                rounded_clip_rect(sp.bounds, clip_bounds, ctx.width, ctx.height);
                             if let Some(next_clip) = next_clip {
                                 hash_scene(child, child_clip_hash, Some(next_clip), ctx, tiles);
                             }
@@ -344,12 +336,49 @@ fn fold_rect(tiles: &mut [u64], ctx: &HashCtx, rect: [f32; 4], prim_hash: u64) {
 }
 
 #[inline]
-fn intersect_f32(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+pub(crate) fn intersect_f32(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
     let l = a[0].max(b[0]);
     let t = a[1].max(b[1]);
     let r = a[2].min(b[2]);
     let bot = a[3].min(b[3]);
     (r > l && bot > t).then_some([l, t, r, bot])
+}
+
+#[inline]
+pub(crate) fn rounded_clip_rect(
+    bounds: Bounds<ScaledPixels>,
+    clip_bounds: Option<[f32; 4]>,
+    width: f32,
+    height: f32,
+) -> Option<[f32; 4]> {
+    let sb = [
+        (bounds.origin.x.0 - AA_MARGIN).max(0.0),
+        (bounds.origin.y.0 - AA_MARGIN).max(0.0),
+        (bounds.right().0 + AA_MARGIN).min(width),
+        (bounds.bottom().0 + AA_MARGIN).min(height),
+    ];
+    if sb[2] <= sb[0] || sb[3] <= sb[1] {
+        return None;
+    }
+    match clip_bounds {
+        Some(cb) => intersect_f32(cb, sb),
+        None => Some(sb),
+    }
+}
+
+#[inline]
+pub(crate) fn rect_mask(r: [f32; 4], rects: &[RECT]) -> u8 {
+    let mut mask = 0u8;
+    for (i, rect) in rects.iter().enumerate().take(8) {
+        if r[0] < rect.right as f32
+            && r[2] > rect.left as f32
+            && r[1] < rect.bottom as f32
+            && r[3] > rect.top as f32
+        {
+            mask |= 1u8 << i;
+        }
+    }
+    mask
 }
 
 #[inline]
@@ -379,7 +408,7 @@ fn finalize_rect(
 }
 
 #[inline]
-fn clipped_rect(
+pub(crate) fn clipped_rect(
     bounds: Bounds<ScaledPixels>,
     mask: ContentMask<ScaledPixels>,
     clip_bounds: Option<[f32; 4]>,
@@ -395,7 +424,7 @@ fn clipped_rect(
 }
 
 #[inline]
-fn shadow_rect(
+pub(crate) fn shadow_rect(
     shadow: &Shadow,
     clip_bounds: Option<[f32; 4]>,
     ctx: &HashCtx,
@@ -420,7 +449,7 @@ fn shadow_rect(
 }
 
 #[inline]
-fn transformed_rect(
+pub(crate) fn transformed_rect(
     bounds: Bounds<ScaledPixels>,
     tm: TransformationMatrix,
     mask: ContentMask<ScaledPixels>,
