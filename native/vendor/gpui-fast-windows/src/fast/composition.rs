@@ -37,7 +37,7 @@ use windows::{
             IDCompositionDevice, IDCompositionRectangleClip, IDCompositionVisual,
             IDCompositionVisual3,
         },
-        Dxgi::{DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, IDXGISwapChain1},
+        Dxgi::{Common::DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, IDXGISwapChain1},
     },
     core::{IUnknown, Interface},
 };
@@ -64,6 +64,12 @@ pub(crate) struct DirectXComposition {
     native_surfaces: Vec<Weak<RefCell<PortalState>>>,
     /// The visuals on the current DirectComposition device.
     tree: Option<VisualTree>,
+}
+
+impl DirectXComposition {
+    pub(crate) fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
 }
 
 struct OverlayResources {
@@ -610,6 +616,7 @@ impl OverlayResources {
             &devices.device,
             width,
             height,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
         )?;
         let (render_target, render_target_view) =
             create_render_target_and_its_view(&swap_chain, &devices.device)?;

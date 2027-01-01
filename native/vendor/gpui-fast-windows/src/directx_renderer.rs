@@ -49,6 +49,7 @@ pub(crate) struct DirectXRenderer {
 
     pub(crate) width: u32,
     pub(crate) height: u32,
+    alpha_mode: DXGI_ALPHA_MODE,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -169,8 +170,16 @@ impl DirectXRenderer {
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
         crate::fast::dynamic_textures::init(&devices.device, &devices.device_context);
 
-        let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
-            .context("Creating DirectX resources")?;
+        let alpha_mode = composition_alpha_mode(WindowBackgroundAppearance::Opaque);
+        let resources = DirectXResources::new(
+            &devices,
+            1,
+            1,
+            hwnd,
+            disable_direct_composition,
+            alpha_mode,
+        )
+        .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
@@ -198,6 +207,7 @@ impl DirectXRenderer {
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
+            alpha_mode,
             skip_draws: false,
             fast_frame: crate::fast::frame::FrameState::default(),
             fast_composition: crate::fast::composition::DirectXComposition::default(),
@@ -307,6 +317,7 @@ impl DirectXRenderer {
             self.height,
             self.hwnd,
             disable_direct_composition,
+            self.alpha_mode,
         )
         .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
@@ -341,6 +352,52 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    pub(crate) fn set_background_appearance(
+        &mut self,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        let desired = composition_alpha_mode(background_appearance);
+        if desired == self.alpha_mode {
+            return Ok(());
+        }
+        self.alpha_mode = desired;
+        let (Some(devices), Some(resources), Some(composition)) = (
+            self.devices.as_ref(),
+            self.resources.as_mut(),
+            self.direct_composition.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        unsafe {
+            devices.device_context.OMSetRenderTargets(None, None);
+        }
+        resources.render_target.take();
+        resources.render_target_view.take();
+        let swap_chain = create_swap_chain_for_composition(
+            &devices.dxgi_factory,
+            &devices.device,
+            self.width,
+            self.height,
+            self.alpha_mode,
+        )?;
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&swap_chain, &devices.device)?;
+        if self.fast_composition.has_tree() {
+            composition.update_swap_chain(&swap_chain)?;
+        } else {
+            composition.set_swap_chain(&swap_chain)?;
+        }
+        resources.swap_chain = swap_chain;
+        resources.render_target = Some(render_target);
+        resources.render_target_view = render_target_view;
+        unsafe {
+            devices
+                .device_context
+                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+        }
+        Ok(())
+    }
+
     pub(crate) fn draw(
         &mut self,
         scene: &Scene,
@@ -351,6 +408,7 @@ impl DirectXRenderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.set_background_appearance(background_appearance)?;
         self.render(scene, background_appearance)?;
         self.present()
     }
@@ -897,6 +955,7 @@ impl DirectXResources {
         height: u32,
         hwnd: HWND,
         disable_direct_composition: bool,
+        alpha_mode: DXGI_ALPHA_MODE,
     ) -> Result<Self> {
         let swap_chain = if disable_direct_composition {
             create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
@@ -906,6 +965,7 @@ impl DirectXResources {
                 &devices.device,
                 width,
                 height,
+                alpha_mode,
             )?
         };
 
@@ -1048,6 +1108,14 @@ impl DirectComposition {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_device.Commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn update_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        unsafe {
+            self.comp_visual.SetContent(swap_chain)?;
             self.comp_device.Commit()?;
         }
         Ok(())
@@ -1315,11 +1383,20 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
 
+#[inline]
+fn composition_alpha_mode(background_appearance: WindowBackgroundAppearance) -> DXGI_ALPHA_MODE {
+    match background_appearance {
+        WindowBackgroundAppearance::Opaque => DXGI_ALPHA_MODE_IGNORE,
+        _ => DXGI_ALPHA_MODE_PREMULTIPLIED,
+    }
+}
+
 pub(crate) fn create_swap_chain_for_composition(
     dxgi_factory: &IDXGIFactory6,
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    alpha_mode: DXGI_ALPHA_MODE,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -1335,7 +1412,7 @@ pub(crate) fn create_swap_chain_for_composition(
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        AlphaMode: alpha_mode,
         Flags: 0,
     };
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
