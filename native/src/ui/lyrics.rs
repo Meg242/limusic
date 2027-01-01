@@ -397,8 +397,11 @@ pub struct LyricsView {
     guessed: Option<(Arc<Lyrics>, Rc<Vec<Vec<LyricWord>>>)>,
     /// The line last right-clicked, for the menu's Copy line.
     menu_line: Rc<Cell<Option<usize>>>,
-    /// Paces the pulsing note on an instrumental break to ~60 fps.
+    /// Paces continuous lyric animations (break note pulse, line glides, line-on fade) to 60/72 fps.
     note_pace: moves::Pace,
+    /// Per-line `is_active` transition state `(from, target, started_at)`, paced through `note_pace`
+    /// instead of unthrottled 144/240 Hz `request_animation_frame`.
+    line_on: HashMap<usize, (f32, bool, Instant)>,
 }
 
 /// A run of words on a line being sung or just sung, drawn by [`sweep::run`] at the song's clock.
@@ -489,6 +492,48 @@ impl LyricsView {
             guessed: None,
             menu_line: Rc::default(),
             note_pace: moves::Pace::default(),
+            line_on: HashMap::new(),
+        }
+    }
+
+    /// Samples a line's `is_active` ease (`0..1` over `LINE_HOVER`) and returns whether it is still
+    /// animating so the view can request a paced 60/72 fps frame via `note_pace`.
+    fn sample_line_on(
+        &mut self,
+        ix: usize,
+        active: bool,
+        now: Instant,
+        curve: &Easing,
+        still: bool,
+    ) -> (f32, bool) {
+        let target_val = if active { 1. } else { 0. };
+        if still {
+            self.line_on.insert(ix, (target_val, active, now));
+            return (target_val, false);
+        }
+        let dur = LINE_HOVER.as_secs_f32().max(1e-3);
+        let entry = self.line_on.entry(ix).or_insert((target_val, active, now));
+        let cur = {
+            let prev_target = if entry.1 { 1. } else { 0. };
+            if (entry.0 - prev_target).abs() < 1e-4 {
+                prev_target
+            } else {
+                let p = (now.duration_since(entry.2).as_secs_f32() / dur).clamp(0., 1.);
+                motion::lerp(entry.0, prev_target, curve.sample(p))
+            }
+        };
+        if entry.1 != active {
+            *entry = (cur, active, now);
+        }
+        if (entry.0 - target_val).abs() < 1e-4 {
+            return (target_val, false);
+        }
+        let p = now.duration_since(entry.2).as_secs_f32() / dur;
+        if p >= 1. {
+            entry.0 = target_val;
+            (target_val, false)
+        } else {
+            (motion::lerp(entry.0, target_val, curve.sample(p)), true)
         }
     }
 
@@ -616,6 +661,7 @@ impl LyricsView {
             // until the line is found in the new layout, so a resize never flashes the top.
             if self.placed_for.as_ref().map(|k| &k.0) != Some(&key.0) {
                 self.scroll.set_offset(point(px(0.), px(0.)));
+                self.line_on.clear();
             }
             self.placed_for = Some(key);
             self.scrolled = None;
@@ -752,7 +798,7 @@ impl Render for LyricsView {
                 this.hands_off_until = Instant::now() + Duration::from_secs(3);
             }));
 
-        let mut note_pulsed = false;
+        let mut needs_pace = false;
         let body = match &lyrics {
             _ if loading => scroller
                 .gap_3()
@@ -831,8 +877,9 @@ impl Render for LyricsView {
                 self.laid_out = Some(key);
                 let dy = self.offsets(geom.as_deref(), n);
                 if !self.glides.is_empty() {
-                    window.request_animation_frame();
+                    needs_pace = true;
                 }
+                let now = Instant::now();
                 let offset_ms = ly.offset_ms;
                 let line_curve = motion::line_curve();
                 let voice = voices(&ly.lines);
@@ -889,17 +936,12 @@ impl Render for LyricsView {
                     let rom_words: Vec<&LyricWord> = rom_all.iter().collect();
                     let id = ElementId::from(("line", ix));
                     // The line being sung grows to full size and takes its colour and opacity,
-                    // over 500 ms; lit under the pointer the same way. In place: this view is
-                    // small and above the page (D24).
-                    let on = motion::follow(
-                        ("line-on", ix),
-                        is_active,
-                        LINE_HOVER,
-                        line_curve.clone(),
-                        false,
-                        window,
-                        cx,
-                    );
+                    // over 500 ms; lit under the pointer the same way. Automatic line-on eases
+                    // ride `note_pace` (60/72 fps) while pointer hover keeps native refresh rate.
+                    let (on, on_anim) = self.sample_line_on(ix, is_active, now, &line_curve, still);
+                    if on_anim {
+                        needs_pace = true;
+                    }
                     let hover = motion::Hover::new(&id, window, cx);
                     let h = hover.follow("lit", LINE_HOVER, line_curve.clone(), false, window, cx);
                     let lit_t = on.max(h);
@@ -958,7 +1000,7 @@ impl Render for LyricsView {
                         // break plays.
                         let since = is_active.then(|| ms - line.time_ms.unwrap_or(0) as f64);
                         if since.is_some() && playing && !still {
-                            note_pulsed = true;
+                            needs_pace = true;
                         }
                         col = col.child(
                             div()
@@ -1131,7 +1173,7 @@ impl Render for LyricsView {
                 .into_any_element(),
         };
 
-        if note_pulsed {
+        if needs_pace {
             self.note_pace.request(window, cx);
         } else {
             self.note_pace.cancel();

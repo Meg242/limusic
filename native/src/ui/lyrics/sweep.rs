@@ -186,10 +186,11 @@ impl Moves {
     }
 }
 
-/// A font size on a 1/20 px grid. GPUI keeps every size it rasterizes a glyph at for good (its
-/// atlas never drops a glyph), so a size that eases continuously would grow it every frame.
+/// A font size on a 0.5 px (~1 physical pixel) grid. GPUI keeps every size it rasterizes a glyph
+/// at for good (its atlas never drops a glyph), so finer sub-pixel steps thrash GPU texture
+/// uploads on every line transition without visible gain.
 pub fn quantize(size: f32) -> f32 {
-    (size * 20.).round() / 20.
+    (size * 2.).round() / 2.
 }
 
 /// `a` mixed toward `b` by `t` in Oklab, as CSS `color-mix(in oklab, ...)` does.
@@ -1147,7 +1148,8 @@ mod tests {
         let bg: Hsla = Rgba { r: 0.05, g: 0.05, b: 0.05, a: 1. }.into();
         let dim = Rgba::from(oklab_mix(gpui::white(), bg, 0.45));
         assert!((dim.r - 0.53).abs() < 0.01 && (dim.r - dim.b).abs() < 1e-3, "{dim:?}");
-        assert_eq!(quantize(19.237), 19.25);
+        assert_eq!(quantize(19.237), 19.0);
+        assert_eq!(quantize(19.26), 19.5);
     }
 
     #[test]
