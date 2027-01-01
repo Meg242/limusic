@@ -798,6 +798,10 @@ impl Harness {
         let (device, context) = [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
             .into_iter()
             .find_map(create_device)?;
+        Self::on(device, context)
+    }
+
+    fn on(device: ID3D11Device, context: ID3D11DeviceContext) -> Option<Harness> {
         let pipelines = DirectXRenderPipelines::new(&device)
             .inspect_err(|error| eprintln!("no pipelines: {error:#}"))
             .ok()?;
@@ -1406,6 +1410,94 @@ fn rounded_clip_inline_and_fallback_partial_damage_match_full_render() {
     let deep_pixels = harness.render(&deep_root, device_size(64, 64), rgba(0xffffffff));
     assert_eq!(pixel(&deep_pixels, 64, 0, 0), [255, 255, 255, 255]);
     assert_eq!(pixel(&deep_pixels, 64, 32, 32), [0, 0, 0, 255]);
+}
+
+/// LIMUSIC: a harness on each graphics card of the machine: a driver's own fault shows on its card
+/// alone.
+fn harness_per_adapter() -> Vec<(String, Harness)> {
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+        Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+    };
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    (0..)
+        .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+        .filter_map(|adapter| {
+            let name = unsafe { adapter.GetDesc1() }.ok()?.Description;
+            let name = String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned();
+            let (mut device, mut context) = (None, None);
+            unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            }
+            .ok()?;
+            Some((name, Harness::on(device?, context?)?))
+        })
+        .collect()
+}
+
+/// LIMUSIC: text drawn after a rounded clip, outside it, is there, and `b2` is never left unbound
+/// between clips: an Intel UHD then lost that text in a wide window. A scene this small does not set
+/// the driver off, so the binding is checked as well as the pixels.
+#[test]
+fn text_outside_a_rounded_clip_is_drawn_on_every_adapter() {
+    for (name, mut harness) in harness_per_adapter() {
+        let extent = device_size(256, 256);
+        let text = |x: f32, y: f32, tile: AtlasTile| SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds: sp(x, y, 16., 16.),
+            content_mask: no_mask(),
+            color: Hsla::from(rgba(0xffffffff)),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        };
+        let build = |harness: &Harness, clipped: bool| {
+            let mut root = Scene::default();
+            root.insert_primitive(quad(sp(0., 0., 256., 256.), Hsla::from(rgba(0x000000ff))));
+            for (n, y) in [(0u32, 20.), (1, 120.)] {
+                if clipped {
+                    let mut pill = Scene::default();
+                    let fill = Hsla::from(rgba(0x222222ff));
+                    pill.insert_primitive(quad(sp(100., y, 120., 40.), fill));
+                    pill.insert_primitive(text(150., y + 12., glyph_tile(harness, 1, true)));
+                    let mut pill = wrap_rounded_clip(pill, sp(100., y, 120., 40.), 20., n);
+                    root.layers.frames.push(pill.layers.frames.pop().unwrap());
+                    root.insert_primitive(pill.polychrome_sprites.pop().unwrap());
+                }
+                root.insert_primitive(text(20., y + 60., glyph_tile(harness, 2 + n, true)));
+            }
+            root.finish();
+            root
+        };
+        let (with, without) = (build(&harness, true), build(&harness, false));
+        let plain = harness.render(&without, extent, rgba(0x000000ff));
+        for frame in 0..4 {
+            let pixels = harness.render(&with, extent, rgba(0x000000ff));
+            for y in [80, 180] {
+                for (x, y) in (0..16).flat_map(|x| (0..16).map(move |dy| (20 + x, y + dy))) {
+                    let (got, want) = (pixel(&pixels, 256, x, y), pixel(&plain, 256, x, y));
+                    assert_eq!(got, want, "{name}, frame {frame}, at {x}, {y}");
+                }
+            }
+            let lit = (80..96).any(|y| pixel(&pixels, 256, 28, y)[0] > 40);
+            assert!(lit, "{name}: the glyph itself is visible");
+            let mut bound = [None];
+            unsafe { harness.context.PSGetConstantBuffers(2, Some(&mut bound)) };
+            assert!(bound[0].is_some(), "{name}: b2 says no clip, it is never left unbound");
+        }
+    }
 }
 
 #[test]

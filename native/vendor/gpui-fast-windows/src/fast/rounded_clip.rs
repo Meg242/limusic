@@ -60,6 +60,8 @@ pub(crate) fn group(scene: &Scene, texture: AtlasTextureId) -> Option<&LayerFram
 pub(crate) struct Masks {
     device: Option<ID3D11Device>,
     params_buffer: Option<ID3D11Buffer>,
+    /// LIMUSIC: no clips, all zeroes. See [`Masks::ensure_empty_buffer`].
+    empty_buffer: Option<ID3D11Buffer>,
     clips: Vec<Clip>,
     bound_clips: Vec<Clip>,
     bound_active: bool,
@@ -129,6 +131,33 @@ impl Masks {
         self.params_buffer
             .as_ref()
             .context("rounded clip params buffer")
+    }
+
+    /// LIMUSIC: what `b2` holds outside every clip. An unbound buffer should read as zero, which
+    /// says "no clip" too, but on an Intel UHD a wide window then lost all its subpixel text
+    /// outside the clips, as if the last one still held. Bound zeroes draw it.
+    fn ensure_empty_buffer(&mut self, device: &ID3D11Device) -> Result<&ID3D11Buffer> {
+        if self.empty_buffer.is_none() {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<ClipParams>() as u32,
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let zeroes = [0u8; std::mem::size_of::<ClipParams>()];
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: zeroes.as_ptr().cast(),
+                ..Default::default()
+            };
+            let mut buffer = None;
+            unsafe {
+                device.CreateBuffer(&desc, Some(&data), Some(&mut buffer))?;
+            }
+            self.empty_buffer = buffer;
+        }
+        self.empty_buffer
+            .as_ref()
+            .context("empty rounded clip buffer")
     }
 
     fn write_params(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
@@ -230,11 +259,11 @@ pub(crate) fn sync(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
     masks.for_device(target.device);
     if masks.clips.is_empty() {
         if masks.bound_active {
-            let none_cb: Option<ID3D11Buffer> = None;
+            let empty = Some(masks.ensure_empty_buffer(target.device)?.clone());
             unsafe {
                 target
                     .device_context
-                    .PSSetConstantBuffers(2, Some(slice::from_ref(&none_cb)));
+                    .PSSetConstantBuffers(2, Some(slice::from_ref(&empty)));
             }
             masks.bound_active = false;
         }
@@ -326,7 +355,7 @@ pub(crate) fn pop_clip(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
     sync(target, masks)
 }
 
-/// Ensures `b2`/`t15` are unbound on a fresh scene draw (before any clips run).
+/// Ensures `b2` holds no clips and `t15` is unbound on a fresh scene draw (before any clips run).
 pub(crate) fn unbind(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
     masks.clips.clear();
     masks.bound_active = true;
