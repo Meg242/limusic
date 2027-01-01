@@ -1,19 +1,27 @@
 // Modified by Longbridge for gpui-fast.
-//! Rounded scopes evaluate an immutable geometry texture of padding edges
-//! directly in the colour shader. Each child appends its geometry and restores
-//! the enclosing stack afterward; no mask render targets or passes are needed.
+//! Rounded scopes evaluate padding-edge geometry directly in the colour shader.
+//! Up to 16 nested scopes are uploaded into a persistent dynamic constant buffer
+//! (`b2`) with zero per-frame texture allocations; deeper nesting falls back to
+//! an immutable geometry texture (`t15`). Each child appends its geometry and
+//! restores the enclosing stack afterward; no mask render targets or passes are
+//! needed.
 
 use std::{path::PathBuf, slice};
 
 use anyhow::{Context as _, Result};
 use gpui::{AtlasTextureId, LayerFrame, Scene};
 use windows::{
-    Win32::Graphics::Direct3D11::{
-        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-        D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_IMMUTABLE, ID3D11Buffer,
-        ID3D11Device, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+    Win32::{
+        Foundation::RECT,
+        Graphics::Direct3D11::{
+            D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+            D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, ID3D11Buffer,
+            ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+            ID3D11Texture2D,
+        },
+        Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC},
     },
-    Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC},
     core::Interface as _,
 };
 
@@ -21,7 +29,9 @@ use crate::directx_renderer::{
     DirectXRenderPipelines, create_path_intermediate_msaa_texture_and_view,
     create_path_intermediate_texture,
 };
-use crate::fast::frame::{FrameState, PathTargets, Target, draw_scene_masked, upload};
+use crate::fast::frame::{FrameState, PathTargets, Target, draw_scene_masked};
+
+const INLINE_CAPACITY: usize = 16;
 
 pub(crate) fn shader_path(original: PathBuf, out_dir: &str) -> PathBuf {
     if original
@@ -49,18 +59,33 @@ pub(crate) fn group(scene: &Scene, texture: AtlasTextureId) -> Option<&LayerFram
 #[derive(Default)]
 pub(crate) struct Masks {
     device: Option<ID3D11Device>,
-    flags: Option<ID3D11Buffer>,
+    params_buffer: Option<ID3D11Buffer>,
     clips: Vec<Clip>,
+    bound_clips: Vec<Clip>,
+    bound_active: bool,
+    bound_texture: bool,
     paths: Vec<PathSlot>,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Clip {
     bounds: [f32; 4],
     horizontal: [f32; 4],
     vertical: [f32; 4],
 }
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ClipParams {
+    count: u32,
+    use_texture: u32,
+    _pad: [u32; 2],
+    inline: [Clip; INLINE_CAPACITY],
+}
+
+const _: () = assert!(std::mem::size_of::<ClipParams>() == 16 + INLINE_CAPACITY * 48);
+const _: () = assert!(std::mem::size_of::<ClipParams>() % 16 == 0);
 
 struct PathSlot {
     size: (u32, u32),
@@ -86,9 +111,53 @@ impl Masks {
         }
     }
 
+    fn ensure_params_buffer(&mut self, device: &ID3D11Device) -> Result<&ID3D11Buffer> {
+        if self.params_buffer.is_none() {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<ClipParams>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut buffer = None;
+            unsafe {
+                device.CreateBuffer(&desc, None, Some(&mut buffer))?;
+            }
+            self.params_buffer = buffer;
+        }
+        self.params_buffer
+            .as_ref()
+            .context("rounded clip params buffer")
+    }
+
+    fn write_params(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
+        let count = u32::try_from(self.clips.len())?;
+        let use_texture = u32::from(self.clips.len() > INLINE_CAPACITY);
+        let mut inline = [Clip::default(); INLINE_CAPACITY];
+        if use_texture == 0 {
+            for (dst, src) in inline.iter_mut().zip(self.clips.iter()) {
+                *dst = *src;
+            }
+        }
+        let params = ClipParams {
+            count,
+            use_texture,
+            _pad: [0; 2],
+            inline,
+        };
+        let buffer = self.ensure_params_buffer(device)?;
+        unsafe {
+            let mut mapped = std::mem::zeroed();
+            context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            std::ptr::copy_nonoverlapping(&params, mapped.pData as *mut ClipParams, 1);
+            context.Unmap(buffer, 0);
+        }
+        Ok(())
+    }
+
     fn clip_view(&self, device: &ID3D11Device) -> Result<Option<ID3D11ShaderResourceView>> {
-        // ps_4_1 does not support StructuredBuffer. Three full-precision
-        // texels per edge preserve the same geometry on the existing profile.
+        // Fallback for >16 nested rounded clips: three full-precision texels per edge.
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 3,
             Height: u32::try_from(self.clips.len())?,
@@ -146,50 +215,85 @@ impl Masks {
 
 pub(crate) fn begin_frame(masks: &mut Masks) {
     masks.clips.clear();
+    masks.bound_clips.clear();
+    masks.bound_active = false;
+    masks.bound_texture = false;
     masks.paths.retain(|slot| slot.used);
     for slot in &mut masks.paths {
         slot.used = false;
     }
 }
 
-pub(crate) fn bind(
-    target: &Target<'_>,
-    masks: &mut Masks,
-    view: Option<&ID3D11ShaderResourceView>,
-) -> Result<()> {
+/// Binds the current `masks.clips` stack to pixel shader constant buffer `b2`
+/// (and `t15` only when nesting exceeds 16).
+pub(crate) fn sync(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
     masks.for_device(target.device);
-    if view.is_some() && masks.flags.is_none() {
-        let values = [1u32, 0, 0, 0];
-        let desc = D3D11_BUFFER_DESC {
-            ByteWidth: 16,
-            Usage: D3D11_USAGE_IMMUTABLE,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: values.as_ptr().cast(),
-            ..Default::default()
-        };
+    if masks.clips.is_empty() {
+        if masks.bound_active {
+            let none_cb: Option<ID3D11Buffer> = None;
+            unsafe {
+                target
+                    .device_context
+                    .PSSetConstantBuffers(2, Some(slice::from_ref(&none_cb)));
+            }
+            masks.bound_active = false;
+        }
+        if masks.bound_texture {
+            let none_srv: Option<ID3D11ShaderResourceView> = None;
+            unsafe {
+                target
+                    .device_context
+                    .PSSetShaderResources(15, Some(slice::from_ref(&none_srv)));
+            }
+            masks.bound_texture = false;
+        }
+        masks.bound_clips.clear();
+        return Ok(());
+    }
+    if masks.bound_active && masks.bound_clips == masks.clips {
+        return Ok(());
+    }
+    masks.write_params(target.device, target.device_context)?;
+    let cb = masks.params_buffer.clone();
+    if masks.clips.len() > INLINE_CAPACITY {
+        let view = masks.clip_view(target.device)?;
         unsafe {
             target
-                .device
-                .CreateBuffer(&desc, Some(&data), Some(&mut masks.flags))?;
+                .device_context
+                .PSSetConstantBuffers(2, Some(slice::from_ref(&cb)));
+            target
+                .device_context
+                .PSSetShaderResources(15, Some(slice::from_ref(&view)));
+        }
+        masks.bound_texture = true;
+    } else {
+        unsafe {
+            target
+                .device_context
+                .PSSetConstantBuffers(2, Some(slice::from_ref(&cb)));
+        }
+        if masks.bound_texture {
+            let none_srv: Option<ID3D11ShaderResourceView> = None;
+            unsafe {
+                target
+                    .device_context
+                    .PSSetShaderResources(15, Some(slice::from_ref(&none_srv)));
+            }
+            masks.bound_texture = false;
         }
     }
-    let flags = if view.is_some() {
-        masks.flags.clone()
-    } else {
-        None
-    };
-    unsafe {
-        target
-            .device_context
-            .PSSetConstantBuffers(2, Some(slice::from_ref(&flags)));
-        target
-            .device_context
-            .PSSetShaderResources(15, Some(slice::from_ref(&view.cloned())));
-    }
+    masks.bound_active = true;
+    masks.bound_clips.clear();
+    masks.bound_clips.extend_from_slice(&masks.clips);
     Ok(())
+}
+
+/// Ensures `b2`/`t15` are unbound on a fresh scene draw (before any clips run).
+pub(crate) fn unbind(target: &Target<'_>, masks: &mut Masks) -> Result<()> {
+    masks.clips.clear();
+    masks.bound_active = true;
+    masks.bound_texture = true;
+    sync(target, masks)
 }
 
 pub(crate) fn draw_group(
@@ -198,7 +302,7 @@ pub(crate) fn draw_group(
     frame: &mut FrameState,
     group: &LayerFrame,
     sprite: &gpui::PolychromeSprite,
-    parent_mask: Option<&ID3D11ShaderResourceView>,
+    scissor_rects: Option<&[RECT]>,
 ) -> Result<()> {
     let child = group.content.scene().context("rounded clip content")?;
     let radii = child
@@ -222,7 +326,12 @@ pub(crate) fn draw_group(
         vertical: [radii.r, radii.g, radii.b, radii.a],
     });
     let result = (|| {
-        let view = frame.rounded_masks.clip_view(target.device)?;
+        sync(target, &mut frame.rounded_masks)?;
+        if target.paths.is_some() {
+            return draw_scene_masked(target, pipelines, frame, child, scissor_rects);
+        }
+        // Fallback path when drawing into a scroll layer tile that has no path
+        // intermediate textures of its own.
         let context = target.device_context;
         let mut parent = [None];
         unsafe {
@@ -236,22 +345,8 @@ pub(crate) fn draw_group(
             texture.GetDesc(&mut desc);
         }
         let size = (desc.Width, desc.Height);
-        let fallback = if target.paths.is_none() {
-            Some(frame.rounded_masks.paths(target.device, size)?)
-        } else {
-            None
-        };
+        let fallback = frame.rounded_masks.paths(target.device, size)?;
         let parent_view = Some(render_target);
-        let paths = target.paths.unwrap_or_else(|| {
-            let image = fallback.as_ref().unwrap();
-            PathTargets {
-                render_target_view: &parent_view,
-                intermediate_texture: &image.intermediate,
-                intermediate_srv: &image.view,
-                msaa_texture: &image.msaa,
-                msaa_view: &image.msaa_target,
-            }
-        });
         let content_target = Target {
             device: target.device,
             device_context: context,
@@ -259,14 +354,15 @@ pub(crate) fn draw_group(
             globals: target.globals,
             paths: Some(PathTargets {
                 render_target_view: &parent_view,
-                ..paths
+                intermediate_texture: &fallback.intermediate,
+                intermediate_srv: &fallback.view,
+                msaa_texture: &fallback.msaa,
+                msaa_view: &fallback.msaa_target,
             }),
         };
-        upload(&content_target, pipelines, child)?;
-        draw_scene_masked(&content_target, pipelines, frame, child, view.as_ref())
+        draw_scene_masked(&content_target, pipelines, frame, child, scissor_rects)
     })();
     frame.rounded_masks.clips.pop();
-    bind(target, &mut frame.rounded_masks, parent_mask)?;
-    frame.state.forget();
+    sync(target, &mut frame.rounded_masks)?;
     result
 }

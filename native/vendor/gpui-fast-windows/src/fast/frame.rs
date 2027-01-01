@@ -6,8 +6,9 @@
 //! texture, and maps the batch constant buffer, for every batch; each path
 //! batch also collects its vertices and sprites into new `Vec`s. This draws
 //! the same batches in the same order with the same draws, but binds through
-//! [`DrawState`], which skips what is already bound, and collects path
-//! vertices and sprites into buffers kept from frame to frame.
+//! [`DrawState`], which skips what is already bound, collects path vertices
+//! and sprites into buffers kept from frame to frame, and uploads parent and
+//! rounded-clip child scenes in a single pass per frame.
 //!
 //! Upstream's loop still runs while a graphics debugger such as PIX captures
 //! the frame, so that each batch keeps its labeled event.
@@ -15,12 +16,19 @@
 use std::slice;
 
 use anyhow::{Context as _, Result};
-use gpui::{Path, PrimitiveBatch, ScaledPixels, Scene};
-use windows::Win32::Graphics::{
-    Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
-    Direct3D11::{
-        ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
-        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+use collections::FxHashMap;
+use gpui::{
+    MonochromeSprite, Path, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow,
+    SubpixelSprite, Underline,
+};
+use windows::Win32::{
+    Foundation::RECT,
+    Graphics::{
+        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+        Direct3D11::{
+            ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+            ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+        },
     },
 };
 
@@ -33,6 +41,83 @@ use crate::fast::globals::UploadedGlobals;
 use crate::fast::layers::{TileCache, composite};
 use crate::{DirectXAtlas, DirectXRenderer};
 
+/// Base offsets into the single-pass uploaded instance buffers for one `Scene`.
+#[derive(Clone, Copy, Default)]
+struct SceneOffsets {
+    shadows: usize,
+    quads: usize,
+    underlines: usize,
+    mono: usize,
+    subpixel: usize,
+    poly: usize,
+}
+
+/// Reusable staging buffers for concatenating a parent `Scene` and all nested
+/// rounded-clip child scenes into one GPU buffer upload per pipeline per frame.
+#[derive(Default)]
+struct UploadScratch {
+    shadows: Vec<Shadow>,
+    quads: Vec<Quad>,
+    underlines: Vec<Underline>,
+    mono: Vec<MonochromeSprite>,
+    subpixel: Vec<SubpixelSprite>,
+    poly: Vec<PolychromeSprite>,
+    offsets: FxHashMap<usize, SceneOffsets>,
+}
+
+impl UploadScratch {
+    fn clear(&mut self) {
+        self.shadows.clear();
+        self.quads.clear();
+        self.underlines.clear();
+        self.mono.clear();
+        self.subpixel.clear();
+        self.poly.clear();
+        self.offsets.clear();
+    }
+
+    fn collect(&mut self, scene: &Scene) {
+        let key = scene as *const Scene as usize;
+        if self.offsets.contains_key(&key) {
+            return;
+        }
+        let offsets = SceneOffsets {
+            shadows: self.shadows.len(),
+            quads: self.quads.len(),
+            underlines: self.underlines.len(),
+            mono: self.mono.len(),
+            subpixel: self.subpixel.len(),
+            poly: self.poly.len(),
+        };
+        self.offsets.insert(key, offsets);
+        self.shadows.extend_from_slice(&scene.shadows);
+        self.quads.extend_from_slice(&scene.quads);
+        self.underlines.extend_from_slice(&scene.underlines);
+        self.mono.extend_from_slice(&scene.monochrome_sprites);
+        self.subpixel.extend_from_slice(&scene.subpixel_sprites);
+        self.poly.extend_from_slice(&scene.polychrome_sprites);
+
+        if scene.layers.frames.is_empty() {
+            return;
+        }
+        for batch in scene.batches() {
+            if let PrimitiveBatch::PolychromeSprites { texture_id, .. } = batch
+                && let Some(group) = crate::fast::rounded_clip::group(scene, texture_id)
+                && let Some(child) = group.content.scene()
+            {
+                self.collect(child);
+            }
+        }
+    }
+
+    fn offsets_for(&self, scene: &Scene) -> SceneOffsets {
+        self.offsets
+            .get(&(scene as *const Scene as usize))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
 /// The renderer's gpui-fast state, kept from frame to frame.
 #[derive(Default)]
 pub(crate) struct FrameState {
@@ -40,6 +125,7 @@ pub(crate) struct FrameState {
     pub(crate) state: DrawState,
     path_vertices: Vec<PathRasterizationSprite>,
     path_sprites: Vec<PathSprite>,
+    uploads: UploadScratch,
     /// The scroll layer tiles the frames composite.
     pub(crate) layers: TileCache,
     pub(crate) rounded_masks: crate::fast::rounded_clip::Masks,
@@ -80,18 +166,23 @@ impl<'a> PathTargets<'a> {
     }
 }
 
-/// Draws `scene`'s batches in place of `DirectXRenderer::render`'s loop, once
-/// the scene's instances are uploaded. Returns `false`, having drawn nothing,
-/// when a graphics debugger is capturing and upstream's labeled loop should
-/// run instead; that loop cannot draw layer tiles, so a scene compositing
-/// them is drawn here regardless.
-pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Result<bool> {
+/// Draws `scene`'s batches in place of `DirectXRenderer::render`'s loop,
+/// uploading all parent and rounded-clip child instances in one pass.
+/// Returns `false`, having drawn nothing, when a graphics debugger is
+/// capturing and upstream's labeled loop should run instead; that loop
+/// cannot draw layer tiles, so a scene compositing them is drawn here
+/// regardless.
+pub(crate) fn draw_batches(
+    renderer: &mut DirectXRenderer,
+    scene: &Scene,
+    scissor_rects: Option<&[RECT]>,
+) -> Result<bool> {
     let devices = renderer.devices.as_ref().context("devices missing")?;
     let capturing = devices
         .annotation
         .as_ref()
         .is_some_and(|annotation| unsafe { annotation.GetStatus().as_bool() });
-    if capturing && scene.layers.frames.is_empty() {
+    if capturing && scene.layers.frames.is_empty() && scissor_rects.is_none() {
         return Ok(false);
     }
     let resources = renderer.resources.as_ref().context("resources missing")?;
@@ -102,16 +193,17 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
         globals: &renderer.globals,
         paths: Some(PathTargets::of(resources)),
     };
-    draw_scene(
+    draw_scene_scissored(
         &target,
         &mut renderer.pipelines,
         &mut renderer.fast_frame,
         scene,
+        scissor_rects,
     )?;
     Ok(true)
 }
 
-/// Uploads `scene`'s instances to the pipelines' buffers, as
+/// Uploads `scene`'s instances directly to the pipelines' buffers, as
 /// `DirectXRenderer::upload_scene_buffers` does.
 pub(crate) fn upload(
     target: &Target<'_>,
@@ -120,42 +212,118 @@ pub(crate) fn upload(
 ) -> Result<()> {
     let (device, context) = (target.device, target.device_context);
     if !scene.shadows.is_empty() {
-        let pipeline = &mut pipelines.shadow_pipeline;
-        pipeline.update_buffer(device, context, &scene.shadows)?;
+        pipelines
+            .shadow_pipeline
+            .update_buffer(device, context, &scene.shadows)?;
     }
     if !scene.quads.is_empty() {
-        let pipeline = &mut pipelines.quad_pipeline;
-        pipeline.update_buffer(device, context, &scene.quads)?;
+        pipelines
+            .quad_pipeline
+            .update_buffer(device, context, &scene.quads)?;
     }
     if !scene.underlines.is_empty() {
-        let pipeline = &mut pipelines.underline_pipeline;
-        pipeline.update_buffer(device, context, &scene.underlines)?;
+        pipelines
+            .underline_pipeline
+            .update_buffer(device, context, &scene.underlines)?;
     }
     if !scene.monochrome_sprites.is_empty() {
-        let pipeline = &mut pipelines.mono_sprites;
-        pipeline.update_buffer(device, context, &scene.monochrome_sprites)?;
+        pipelines
+            .mono_sprites
+            .update_buffer(device, context, &scene.monochrome_sprites)?;
     }
     if !scene.subpixel_sprites.is_empty() {
-        let pipeline = &mut pipelines.subpixel_sprites;
-        pipeline.update_buffer(device, context, &scene.subpixel_sprites)?;
+        pipelines
+            .subpixel_sprites
+            .update_buffer(device, context, &scene.subpixel_sprites)?;
     }
     if !scene.polychrome_sprites.is_empty() {
-        let pipeline = &mut pipelines.poly_sprites;
-        pipeline.update_buffer(device, context, &scene.polychrome_sprites)?;
+        pipelines
+            .poly_sprites
+            .update_buffer(device, context, &scene.polychrome_sprites)?;
     }
     Ok(())
 }
 
-/// Draws `scene`'s batches, whose instances are uploaded, into the render
-/// target bound on the device context.
+fn has_rounded_clips(scene: &Scene) -> bool {
+    scene.layers.frames.iter().any(|frame| frame.tile_size == 0)
+}
+
+fn upload_scene_tree(
+    target: &Target<'_>,
+    pipelines: &mut DirectXRenderPipelines,
+    frame: &mut FrameState,
+    scene: &Scene,
+) -> Result<()> {
+    if !has_rounded_clips(scene) {
+        frame.uploads.offsets.clear();
+        return upload(target, pipelines, scene);
+    }
+    frame.uploads.clear();
+    frame.uploads.collect(scene);
+    let (device, context) = (target.device, target.device_context);
+    if !frame.uploads.shadows.is_empty() {
+        pipelines
+            .shadow_pipeline
+            .update_buffer(device, context, &frame.uploads.shadows)?;
+    }
+    if !frame.uploads.quads.is_empty() {
+        pipelines
+            .quad_pipeline
+            .update_buffer(device, context, &frame.uploads.quads)?;
+    }
+    if !frame.uploads.underlines.is_empty() {
+        pipelines
+            .underline_pipeline
+            .update_buffer(device, context, &frame.uploads.underlines)?;
+    }
+    if !frame.uploads.mono.is_empty() {
+        pipelines
+            .mono_sprites
+            .update_buffer(device, context, &frame.uploads.mono)?;
+    }
+    if !frame.uploads.subpixel.is_empty() {
+        pipelines
+            .subpixel_sprites
+            .update_buffer(device, context, &frame.uploads.subpixel)?;
+    }
+    if !frame.uploads.poly.is_empty() {
+        pipelines
+            .poly_sprites
+            .update_buffer(device, context, &frame.uploads.poly)?;
+    }
+    Ok(())
+}
+
+/// Uploads and draws `scene`'s batches into the render target bound on the
+/// device context.
 pub(crate) fn draw_scene(
     target: &Target<'_>,
     pipelines: &mut DirectXRenderPipelines,
     frame: &mut FrameState,
     scene: &Scene,
 ) -> Result<()> {
-    let result = draw_scene_masked(target, pipelines, frame, scene, None);
-    crate::fast::rounded_clip::bind(target, &mut frame.rounded_masks, None)?;
+    draw_scene_scissored(target, pipelines, frame, scene, None)
+}
+
+pub(crate) fn draw_scene_scissored(
+    target: &Target<'_>,
+    pipelines: &mut DirectXRenderPipelines,
+    frame: &mut FrameState,
+    scene: &Scene,
+    scissor_rects: Option<&[RECT]>,
+) -> Result<()> {
+    upload_scene_tree(target, pipelines, frame, scene)?;
+    frame.state.forget();
+    crate::fast::rounded_clip::unbind(target, &mut frame.rounded_masks)?;
+    if let Some([rect]) = scissor_rects {
+        unsafe {
+            target
+                .device_context
+                .RSSetScissorRects(Some(slice::from_ref(rect)));
+        }
+    }
+    let result = draw_scene_masked(target, pipelines, frame, scene, scissor_rects);
+    let _ = crate::fast::rounded_clip::unbind(target, &mut frame.rounded_masks);
     result
 }
 
@@ -164,7 +332,7 @@ pub(crate) fn draw_scene_masked(
     pipelines: &mut DirectXRenderPipelines,
     frame: &mut FrameState,
     scene: &Scene,
-    mask: Option<&ID3D11ShaderResourceView>,
+    scissor_rects: Option<&[RECT]>,
 ) -> Result<()> {
     let batch_params = target
         .globals
@@ -172,8 +340,10 @@ pub(crate) fn draw_scene_masked(
         .as_ref()
         .context("batch params buffer missing")?;
     let device_context = target.device_context;
-    frame.state.forget();
-    let mut restore_upload = false;
+    let offsets = frame.uploads.offsets_for(scene);
+    // When there is a single scissor rect, it is already bound once before
+    // `draw_scene_masked`; only multi-rect frames rebind per batch.
+    let multi_rects = scissor_rects.filter(|rects| rects.len() > 1);
 
     for batch in scene.batches() {
         if let PrimitiveBatch::PolychromeSprites {
@@ -189,17 +359,11 @@ pub(crate) fn draw_scene_masked(
                     frame,
                     group,
                     &scene.polychrome_sprites[index],
-                    mask,
+                    scissor_rects,
                 )?;
             }
-            restore_upload = true;
             continue;
         }
-        if restore_upload {
-            upload(target, pipelines, scene)?;
-            restore_upload = false;
-        }
-        crate::fast::rounded_clip::bind(target, &mut frame.rounded_masks, mask)?;
         let FrameState {
             state,
             path_vertices,
@@ -212,14 +376,21 @@ pub(crate) fn draw_scene_masked(
             state,
             batch_params,
             sampler: &target.globals.sampler,
+            multi_rects,
         };
         match batch {
-            PrimitiveBatch::Shadows(range) => {
-                draw.instances(&pipelines.shadow_pipeline, range.start, range.len(), None)
-            }
-            PrimitiveBatch::Quads(range) => {
-                draw.instances(&pipelines.quad_pipeline, range.start, range.len(), None)
-            }
+            PrimitiveBatch::Shadows(range) => draw.instances(
+                &pipelines.shadow_pipeline,
+                offsets.shadows + range.start,
+                range.len(),
+                None,
+            ),
+            PrimitiveBatch::Quads(range) => draw.instances(
+                &pipelines.quad_pipeline,
+                offsets.quads + range.start,
+                range.len(),
+                None,
+            ),
             PrimitiveBatch::Paths(range) => {
                 let paths = &scene.paths[range];
                 if paths.is_empty() {
@@ -251,7 +422,7 @@ pub(crate) fn draw_scene_masked(
             }
             PrimitiveBatch::Underlines(range) => draw.instances(
                 &pipelines.underline_pipeline,
-                range.start,
+                offsets.underlines + range.start,
                 range.len(),
                 None,
             ),
@@ -261,7 +432,7 @@ pub(crate) fn draw_scene_masked(
                     continue;
                 };
                 let pipeline = &pipelines.mono_sprites;
-                draw.instances(pipeline, range.start, range.len(), Some(&view))
+                draw.instances(pipeline, offsets.mono + range.start, range.len(), Some(&view))
             }
             PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                 // The atlas has released the texture; upstream skips the batch.
@@ -269,7 +440,12 @@ pub(crate) fn draw_scene_masked(
                     continue;
                 };
                 let pipeline = &pipelines.subpixel_sprites;
-                draw.instances(pipeline, range.start, range.len(), Some(&view))
+                draw.instances(
+                    pipeline,
+                    offsets.subpixel + range.start,
+                    range.len(),
+                    Some(&view),
+                )
             }
             PrimitiveBatch::PolychromeSprites { texture_id, range }
                 if composite::is_layer_texture(texture_id) =>
@@ -283,7 +459,12 @@ pub(crate) fn draw_scene_masked(
                     };
                     let pipeline = &pipelines.poly_sprites;
                     let sampler = std::mem::replace(&mut draw.sampler, layers.sampler());
-                    let drawn = draw.instances(pipeline, run.start, run.len(), Some(view));
+                    let drawn = draw.instances(
+                        pipeline,
+                        offsets.poly + run.start,
+                        run.len(),
+                        Some(view),
+                    );
                     draw.sampler = sampler;
                     drawn
                 })
@@ -294,7 +475,7 @@ pub(crate) fn draw_scene_masked(
                     continue;
                 };
                 let pipeline = &pipelines.poly_sprites;
-                draw.instances(pipeline, range.start, range.len(), Some(&view))
+                draw.instances(pipeline, offsets.poly + range.start, range.len(), Some(&view))
             }
             // Upstream draws nothing for surfaces on Windows either.
             PrimitiveBatch::Surfaces(_) => Ok(()),
@@ -310,6 +491,7 @@ struct Draw<'a> {
     state: &'a mut DrawState,
     batch_params: &'a ID3D11Buffer,
     sampler: &'a Option<ID3D11SamplerState>,
+    multi_rects: Option<&'a [RECT]>,
 }
 
 impl Draw<'_> {
@@ -338,7 +520,16 @@ impl Draw<'_> {
         if let Some(texture) = texture {
             self.state.set_texture(context, texture, self.sampler);
         }
-        unsafe { context.DrawInstanced(4, instance_count as u32, 0, 0) };
+        if let Some(rects) = self.multi_rects {
+            for rect in rects {
+                unsafe {
+                    context.RSSetScissorRects(Some(slice::from_ref(rect)));
+                    context.DrawInstanced(4, instance_count as u32, 0, 0);
+                }
+            }
+        } else {
+            unsafe { context.DrawInstanced(4, instance_count as u32, 0, 0) };
+        }
         Ok(())
     }
 }

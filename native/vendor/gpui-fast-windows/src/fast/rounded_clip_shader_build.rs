@@ -79,6 +79,7 @@ pub fn source(original: &str, alpha: &str) -> String {
     }
     format!(
         r#"
+#define FAST_CLIP_INLINE_CAPACITY 16
 struct FastRoundedClip {{
   float4 bounds;
   float4 horizontal;
@@ -105,18 +106,27 @@ float fast_rounded_clip_coverage(float2 position, FastRoundedClip shape) {{
   return clamp(0.5f - distance, 0.0f, 1.0f);
 }}
 Texture2D<float4> fast_clip_shapes : register(t15);
-cbuffer FastClipParams : register(b2) {{ uint fast_clip_enabled; uint3 fast_clip_pad; }};
+cbuffer FastClipParams : register(b2) {{
+  uint fast_clip_count;
+  uint fast_clip_use_texture;
+  uint2 fast_clip_pad;
+  FastRoundedClip fast_clip_inline[FAST_CLIP_INLINE_CAPACITY];
+}};
 float fast_clip_coverage(float2 position) {{
-    if (fast_clip_enabled == 0) return 1.0;
-    uint width = 0, count = 0;
-    fast_clip_shapes.GetDimensions(width, count);
+    if (fast_clip_count == 0) return 1.0;
     float coverage = 1.0;
-    [loop] for (uint index = 0; index < count; ++index) {{
-        FastRoundedClip shape;
-        shape.bounds = fast_clip_shapes.Load(int3(0, index, 0));
-        shape.horizontal = fast_clip_shapes.Load(int3(1, index, 0));
-        shape.vertical = fast_clip_shapes.Load(int3(2, index, 0));
-        coverage = min(coverage, fast_rounded_clip_coverage(position, shape));
+    if (fast_clip_use_texture == 0) {{
+        [loop] for (uint index = 0; index < fast_clip_count; ++index) {{
+            coverage = min(coverage, fast_rounded_clip_coverage(position, fast_clip_inline[index]));
+        }}
+    }} else {{
+        [loop] for (uint index = 0; index < fast_clip_count; ++index) {{
+            FastRoundedClip shape;
+            shape.bounds = fast_clip_shapes.Load(int3(0, index, 0));
+            shape.horizontal = fast_clip_shapes.Load(int3(1, index, 0));
+            shape.vertical = fast_clip_shapes.Load(int3(2, index, 0));
+            coverage = min(coverage, fast_rounded_clip_coverage(position, shape));
+        }}
     }}
     return coverage;
 }}

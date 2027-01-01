@@ -428,10 +428,10 @@ impl DirectXRenderer {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
         })?;
-        self.upload_scene_buffers(scene)?;
-        if crate::fast::frame::draw_batches(self, scene)? {
+        if crate::fast::frame::draw_batches(self, scene, None)? {
             return Ok(());
         }
+        self.upload_scene_buffers(scene)?;
 
         let annotation = self
             .devices

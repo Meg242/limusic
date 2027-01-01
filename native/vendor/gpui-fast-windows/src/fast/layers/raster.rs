@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_VIEWPORT, ID3D11ShaderResourceV
 
 use crate::DirectXRenderer;
 use crate::directx_renderer::DirectXRenderPipelines;
-use crate::fast::frame::{FrameState, Target, draw_scene, upload};
+use crate::fast::frame::{FrameState, Target, draw_scene};
 use crate::fast::layers::composite;
 
 /// Forwarded to by `DirectXRenderer::render` before it draws the frame:
@@ -106,7 +106,6 @@ pub(crate) fn rasterize(
                         Some(slice::from_ref(&target.globals.batch_params_buffer)),
                     );
                 }
-                upload(target, pipelines, &tile_scene)?;
                 draw_scene(target, pipelines, frame, &tile_scene)
             })
         });
