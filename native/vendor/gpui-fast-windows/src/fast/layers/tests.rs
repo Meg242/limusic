@@ -43,7 +43,8 @@ use crate::directx_renderer::{
     DirectXGlobalElements, DirectXRenderPipelines, RENDER_TARGET_FORMAT,
     create_path_intermediate_msaa_texture_and_view, create_path_intermediate_texture,
 };
-use crate::fast::frame::{FrameState, PathTargets, Target, draw_scene, upload};
+use crate::fast::damage::{DamagePlan, DamageTracker};
+use crate::fast::frame::{FrameState, PathTargets, Target, draw_scene_scissored};
 use crate::fast::layers::TileCache;
 use crate::fast::layers::raster::{clear_color, rasterize};
 use crate::fast::layers::tile_cache::create_globals;
@@ -850,12 +851,56 @@ impl Harness {
 
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         let texture = create_target_texture(&self.device, width, height)?;
+        self.render_into(&texture, width, height, scene, clear, None)?;
+        read_back(&self.device, &self.context, &texture)
+    }
+
+    /// Renders `scene_a` full-frame, then applies `scene_b` partially using
+    /// `DamageTracker`, `ID3D11DeviceContext1::ClearView`, and hardware
+    /// scissor clipping.
+    fn render_partial_after(
+        &mut self,
+        scene_a: &Scene,
+        scene_b: &Scene,
+        size: Size<DevicePixels>,
+        clear: Rgba,
+    ) -> (DamagePlan, Vec<u8>) {
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        let texture = create_target_texture(&self.device, width, height).unwrap();
+        let mut tracker = DamageTracker::new();
+        let appearance = gpui::WindowBackgroundAppearance::Opaque;
+        assert_eq!(
+            tracker.plan(scene_a, width, height, appearance, self.atlas.eviction_epoch()),
+            DamagePlan::Full
+        );
+        self.render_into(&texture, width, height, scene_a, clear, None)
+            .unwrap();
+        tracker.commit();
+
+        let plan = tracker.plan(scene_b, width, height, appearance, self.atlas.eviction_epoch());
+        if let DamagePlan::Partial(ref rects) = plan {
+            self.render_into(&texture, width, height, scene_b, clear, Some(rects))
+                .unwrap();
+            tracker.commit();
+        }
+        let pixels = read_back(&self.device, &self.context, &texture).unwrap();
+        (plan, pixels)
+    }
+
+    fn render_into(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+        clear: Rgba,
+        scissor_rects: Option<&[windows::Win32::Foundation::RECT]>,
+    ) -> Result<()> {
         let mut render_target = None;
         unsafe {
             self.device
-                .CreateRenderTargetView(&texture, None, Some(&mut render_target))?
+                .CreateRenderTargetView(texture, None, Some(&mut render_target))?
         };
-        // The window's path textures, as `DirectXResources::new` makes them.
         let (intermediate_texture, intermediate_srv) =
             create_path_intermediate_texture(&self.device, width, height)?;
         let (msaa_texture, msaa_view) =
@@ -874,13 +919,32 @@ impl Harness {
             }),
         };
         let globals = create_globals(&self.device, width, height)?;
-        // What `DirectXRenderer::pre_draw` binds.
         let context = &self.context;
+        let color = [clear.r, clear.g, clear.b, clear.a];
+        if let Some(rects) = scissor_rects {
+            use windows::core::Interface as _;
+            let context1: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext1 =
+                context.cast()?;
+            let scissor_rs = create_rasterizer_state_with(&self.device, true)?;
+            unsafe {
+                context1.ClearView(
+                    render_target.as_ref().context("render target view")?,
+                    &color,
+                    Some(rects),
+                );
+                context.RSSetState(&scissor_rs);
+            }
+        } else {
+            let normal_rs = create_rasterizer_state_with(&self.device, false)?;
+            unsafe {
+                context.RSSetState(&normal_rs);
+                context.ClearRenderTargetView(
+                    render_target.as_ref().context("render target view")?,
+                    &color,
+                );
+            }
+        }
         unsafe {
-            context.ClearRenderTargetView(
-                render_target.as_ref().context("render target view")?,
-                &[clear.r, clear.g, clear.b, clear.a],
-            );
             context.OMSetRenderTargets(Some(slice::from_ref(&render_target)), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.,
@@ -895,10 +959,19 @@ impl Harness {
                 .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
             context.PSSetConstantBuffers(0, Some(slice::from_ref(&globals)));
         }
-        upload(&target, &mut self.pipelines, scene)?;
-        draw_scene(&target, &mut self.pipelines, &mut self.frame, scene)?;
-        unsafe { context.OMSetRenderTargets(None, None) };
-        read_back(&self.device, context, &texture)
+        let res = draw_scene_scissored(
+            &target,
+            &mut self.pipelines,
+            &mut self.frame,
+            scene,
+            scissor_rects,
+        );
+        let normal_rs = create_rasterizer_state_with(&self.device, false)?;
+        unsafe {
+            context.RSSetState(&normal_rs);
+            context.OMSetRenderTargets(None, None);
+        }
+        res
     }
 }
 
@@ -928,6 +1001,15 @@ fn create_device(driver_type: D3D_DRIVER_TYPE) -> Option<(ID3D11Device, ID3D11De
 
 /// The rasterizer state `DirectXResources::new` sets.
 fn set_rasterizer_state(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
+    let state = create_rasterizer_state_with(device, false)?;
+    unsafe { context.RSSetState(&state) };
+    Ok(())
+}
+
+fn create_rasterizer_state_with(
+    device: &ID3D11Device,
+    scissor_enable: bool,
+) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -936,16 +1018,13 @@ fn set_rasterizer_state(device: &ID3D11Device, context: &ID3D11DeviceContext) ->
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor_enable.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
     let mut state = None;
-    unsafe {
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        context.RSSetState(state.as_ref());
-    }
-    Ok(())
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("creating test rasterizer state")
 }
 
 fn create_target_texture(
@@ -1090,4 +1169,241 @@ fn composition_whole_scene_matches_replayed_surface_pixels(cx: &mut gpui::TestAp
             }
         })
         .unwrap();
+}
+
+#[test]
+fn partial_damage_matches_full_render_bit_for_bit() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no Direct3D 11 device");
+        return;
+    };
+    let extent = device_size(512, 512);
+    let bg = Hsla::from(rgba(0x101018ff));
+    let sub_tile = harness
+        .atlas
+        .get_or_insert_with(
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(42),
+                font_size: px(24.),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            }),
+            &mut || {
+                let mut bytes = vec![0u8; 16 * 16 * 4];
+                for y in 2..14 {
+                    for x in 2..14 {
+                        let idx = (y * 16 + x) * 4;
+                        bytes[idx] = 200;
+                        bytes[idx + 1] = 160;
+                        bytes[idx + 2] = 240;
+                        bytes[idx + 3] = 255;
+                    }
+                }
+                Ok(Some((device_size(16, 16), Cow::Owned(bytes))))
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // Scene A: opaque background, static box + shadow on left, two overlapping boxes, subpixel glyph.
+    let mut scene_a = Scene::default();
+    scene_a.insert_primitive(quad(sp(0., 0., 512., 512.), bg));
+    scene_a.insert_primitive(Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(24.),
+        bounds: sp(40., 40., 80., 80.),
+        corner_radii: Corners::all(ScaledPixels(8.)),
+        content_mask: ContentMask {
+            bounds: sp(0., 0., 512., 512.),
+        },
+        color: Hsla::from(rgba(0x00000080)),
+        element_bounds: sp(40., 40., 80., 80.),
+        element_corner_radii: Corners::all(ScaledPixels(8.)),
+        inset: 0,
+        pad: 0,
+    });
+    scene_a.insert_primitive(quad(sp(40., 40., 80., 80.), Hsla::from(rgba(0x334455ff))));
+    scene_a.insert_primitive(quad(sp(200., 80., 60., 60.), Hsla::from(rgba(0xff2244ff))));
+    scene_a.insert_primitive(quad(sp(230., 100., 60., 60.), Hsla::from(rgba(0x22cc88ff))));
+    scene_a.insert_primitive(SubpixelSprite {
+        order: 0,
+        pad: 0,
+        tile: sub_tile.clone(),
+        bounds: sp(320., 320., 16., 16.),
+        content_mask: ContentMask {
+            bounds: sp(0., 0., 512., 512.),
+        },
+        color: Hsla::from(rgba(0x888888ff)),
+        transformation: TransformationMatrix::unit(),
+    });
+    scene_a.finish();
+
+    // Scene B: static left shadow+box UNCHANGED, overlapping pair z-swapped, subpixel glyph lit & moved.
+    let mut scene_b = Scene::default();
+    scene_b.insert_primitive(quad(sp(0., 0., 512., 512.), bg));
+    scene_b.insert_primitive(Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(24.),
+        bounds: sp(40., 40., 80., 80.),
+        corner_radii: Corners::all(ScaledPixels(8.)),
+        content_mask: ContentMask {
+            bounds: sp(0., 0., 512., 512.),
+        },
+        color: Hsla::from(rgba(0x00000080)),
+        element_bounds: sp(40., 40., 80., 80.),
+        element_corner_radii: Corners::all(ScaledPixels(8.)),
+        inset: 0,
+        pad: 0,
+    });
+    scene_b.insert_primitive(quad(sp(40., 40., 80., 80.), Hsla::from(rgba(0x334455ff))));
+    scene_b.insert_primitive(quad(sp(230., 100., 60., 60.), Hsla::from(rgba(0x22cc88ff))));
+    scene_b.insert_primitive(quad(sp(200., 80., 60., 60.), Hsla::from(rgba(0xff2244ff))));
+    scene_b.insert_primitive(SubpixelSprite {
+        order: 0,
+        pad: 0,
+        tile: sub_tile,
+        bounds: sp(320., 320., 16., 16.),
+        content_mask: ContentMask {
+            bounds: sp(0., 0., 512., 512.),
+        },
+        color: Hsla::from(rgba(0xffffffff)),
+        transformation: TransformationMatrix::unit()
+            .translate(point(ScaledPixels(90.), ScaledPixels(40.))),
+    });
+    scene_b.finish();
+
+    let (plan, partial_pixels) =
+        harness.render_partial_after(&scene_a, &scene_b, extent, rgba(0xffffffff));
+    match &plan {
+        DamagePlan::Partial(rects) => {
+            assert!(!rects.is_empty() && rects.len() <= 4, "rects={rects:?}");
+        }
+        other => panic!("expected partial damage plan, got {other:?}"),
+    }
+    let full_pixels = harness.render(&scene_b, extent, rgba(0xffffffff));
+    assert_same_pixels(&partial_pixels, &full_pixels, 512);
+}
+
+fn wrap_rounded_clip(
+    mut child: Scene,
+    clip_bounds: Bounds<ScaledPixels>,
+    radius: f32,
+    key_offset: u32,
+) -> Scene {
+    use gpui::{AtlasTextureId, AtlasTextureKind, LayerContent, TileId};
+    child.layers.frames.push(LayerFrame {
+        key: LayerKey(u32::MAX),
+        generation: 0,
+        background: Rgba {
+            r: radius,
+            g: radius,
+            b: radius,
+            a: radius,
+        },
+        tile_size: 0,
+        content: Scene::default().into(),
+        dirty_tiles: Vec::new(),
+    });
+    child.finish();
+
+    let mut parent = Scene::default();
+    let key = LayerKey(0x0100_0000 + key_offset);
+    parent.layers.frames.push(LayerFrame {
+        key,
+        generation: 0,
+        background: Rgba::default(),
+        tile_size: 0,
+        content: LayerContent::from(child),
+        dirty_tiles: Vec::new(),
+    });
+    parent.insert_primitive(PolychromeSprite {
+        order: 0,
+        pad: 0,
+        grayscale: false.into(),
+        opacity: 1.,
+        bounds: clip_bounds,
+        content_mask: ContentMask {
+            bounds: clip_bounds,
+        },
+        corner_radii: Corners::all(ScaledPixels(radius)),
+        tile: AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0xF100_0000 + key_offset,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Default::default(),
+        },
+    });
+    parent
+}
+
+#[test]
+fn rounded_clip_inline_and_fallback_partial_damage_match_full_render() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no Direct3D 11 device");
+        return;
+    };
+    let extent = device_size(256, 256);
+    let bg = Hsla::from(rgba(0x112233ff));
+
+    // Nested inline rounded clips (depth = 2 <= 16) + sibling updated quad for partial damage.
+    let build_scene = |inner_color: Rgba, badge_color: Rgba| {
+        let mut leaf = Scene::default();
+        leaf.insert_primitive(quad(sp(20., 20., 120., 120.), Hsla::from(inner_color)));
+        let inner = wrap_rounded_clip(leaf, sp(20., 20., 120., 120.), 28., 0);
+        let mut outer = wrap_rounded_clip(inner, sp(16., 16., 128., 128.), 36., 1);
+        let mut root = Scene::default();
+        root.insert_primitive(quad(sp(0., 0., 256., 256.), bg));
+        // Embed outer clip group directly into root scene.
+        let frame = outer.layers.frames.pop().unwrap();
+        let sprite = outer.polychrome_sprites.pop().unwrap();
+        root.layers.frames.push(frame);
+        root.insert_primitive(sprite);
+        root.insert_primitive(quad(sp(180., 180., 40., 40.), Hsla::from(badge_color)));
+        root.finish();
+        root
+    };
+
+    let scene_a = build_scene(rgba(0xcc4422ff), rgba(0x33aa66ff));
+    let scene_b = build_scene(rgba(0xcc4422ff), rgba(0xffee22ff));
+    let (plan, partial_b) =
+        harness.render_partial_after(&scene_a, &scene_b, extent, rgba(0xffffffff));
+    assert!(matches!(plan, DamagePlan::Partial(_)), "plan={plan:?}");
+    let full_b = harness.render(&scene_b, extent, rgba(0xffffffff));
+    assert_same_pixels(&partial_b, &full_b, 256);
+    // Outer rounded corner at (17, 17) must remain background (clipped by b2 cbuffer).
+    assert_eq!(pixel(&full_b, 256, 17, 17), [0x11, 0x22, 0x33, 255]);
+    // Center of rounded box must show inner quad color.
+    assert_eq!(pixel(&full_b, 256, 80, 80), [0xcc, 0x44, 0x22, 255]);
+
+    // Also update the quad *inside* the nested rounded clip to verify partial repaint through b2.
+    let scene_c = build_scene(rgba(0x4488eeff), rgba(0xffee22ff));
+    let (plan_c, partial_c) =
+        harness.render_partial_after(&scene_b, &scene_c, extent, rgba(0xffffffff));
+    assert!(matches!(plan_c, DamagePlan::Partial(_)), "plan_c={plan_c:?}");
+    let full_c = harness.render(&scene_c, extent, rgba(0xffffffff));
+    assert_same_pixels(&partial_c, &full_c, 256);
+
+    // Deep nesting (>16) exercises the `t15` texture fallback and unwinds back to inline/unbound.
+    let mut deep = Scene::default();
+    deep.insert_primitive(quad(sp(0., 0., 64., 64.), Hsla::from(rgba(0x000000ff))));
+    for depth in 0..18u32 {
+        deep = wrap_rounded_clip(deep, sp(0., 0., 64., 64.), 20. + depth as f32 * 0.1, depth);
+    }
+    let mut deep_root = Scene::default();
+    deep_root.insert_primitive(quad(sp(0., 0., 64., 64.), Hsla::from(rgba(0xffffffff))));
+    let frame = deep.layers.frames.pop().unwrap();
+    let sprite = deep.polychrome_sprites.pop().unwrap();
+    deep_root.layers.frames.push(frame);
+    deep_root.insert_primitive(sprite);
+    deep_root.finish();
+    let deep_pixels = harness.render(&deep_root, device_size(64, 64), rgba(0xffffffff));
+    assert_eq!(pixel(&deep_pixels, 64, 0, 0), [255, 255, 255, 255]);
+    assert_eq!(pixel(&deep_pixels, 64, 32, 32), [0, 0, 0, 255]);
 }

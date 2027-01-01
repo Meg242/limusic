@@ -18,7 +18,13 @@
 //! recovers from a lost device; textures are then recreated on their next
 //! upload instead of being handed a stale pointer.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -37,11 +43,22 @@ use windows::Win32::Graphics::{
 /// BGRA8, matching the scene's polychrome sprite format.
 const BYTES_PER_PIXEL: u32 = 4;
 
+/// Monotonic mutation counter for dynamic textures (e.g. music video frames
+/// updated in place) so tile damage hashing notices pixel updates even when
+/// the sprite primitive itself is unchanged.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 struct Entry {
     size: Size<DevicePixels>,
     /// `None` after a lost device: the size survives so the next upload can
     /// rebuild the texture, but the old GPU objects belong to a dead device.
     gpu: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    generation: u64,
 }
 
 struct DirectXDynamicTextures {
@@ -86,7 +103,20 @@ pub(crate) fn handle_device_lost(device: &ID3D11Device, device_context: &ID3D11D
     *platform.gpu.write() = (device.clone(), device_context.clone());
     for entry in platform.textures.lock().values_mut() {
         entry.gpu = None;
+        entry.generation = next_generation();
     }
+}
+
+/// The current mutation generation of `id` if it names a dynamic texture, or
+/// `None` for normal atlas textures.
+pub(crate) fn generation(id: AtlasTextureId) -> Option<u64> {
+    if LIVE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let platform = PLATFORM.read();
+    let platform = platform.as_ref()?;
+    let textures = platform.textures.lock();
+    textures.get(&id.index).map(|entry| entry.generation)
 }
 
 /// The view a sprite of this texture binds, if the id names a live one.
@@ -113,13 +143,18 @@ impl DynamicTexturePlatform for DirectXDynamicTextures {
         };
         upload(&device_context, &texture, size, bounds, bytes)?;
         let view = create_view(&device, &texture)?;
-        self.textures.lock().insert(
+        let mut textures = self.textures.lock();
+        let prev = textures.insert(
             id.atlas_texture_id().index,
             Entry {
                 size,
                 gpu: Some((texture, view)),
+                generation: next_generation(),
             },
         );
+        if prev.is_none() {
+            LIVE_COUNT.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -149,11 +184,20 @@ impl DynamicTexturePlatform for DirectXDynamicTextures {
             );
         }
         let (texture, _) = entry.gpu.as_ref().expect("texture was just rebuilt");
-        upload(&device_context, texture, size, bounds, bytes)
+        upload(&device_context, texture, size, bounds, bytes)?;
+        entry.generation = next_generation();
+        Ok(())
     }
 
     fn remove_texture(&self, id: DynamicTextureId) {
-        self.textures.lock().remove(&id.atlas_texture_id().index);
+        if self
+            .textures
+            .lock()
+            .remove(&id.atlas_texture_id().index)
+            .is_some()
+        {
+            LIVE_COUNT.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 

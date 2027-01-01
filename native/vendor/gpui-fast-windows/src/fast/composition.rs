@@ -250,6 +250,7 @@ fn draw(
     if renderer.skip_draws || !crate::fast::device_recovery::can_draw(renderer) {
         return Ok(());
     }
+    renderer.fast_damage.invalidate();
 
     let whole_scene = whole_scene_layer(scene.scene(), scene.layers());
     for (layer_index, layer) in scene.layers().iter().enumerate() {

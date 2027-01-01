@@ -917,6 +917,34 @@ impl Background {
         }
     }
 
+    /// LIMUSIC: hashes all visual fields of this background without reading
+    /// struct padding bytes, for renderer-level tile damage tracking.
+    pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
+        let f = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+        hasher.write_u8(self.tag as u8);
+        hasher.write_u8(self.color_space as u8);
+        for v in [
+            self.solid.h,
+            self.solid.s,
+            self.solid.l,
+            self.solid.a,
+            self.gradient_angle_or_pattern_height,
+        ] {
+            hasher.write_u32(f(v));
+        }
+        for stop in &self.colors {
+            for v in [
+                stop.color.h,
+                stop.color.s,
+                stop.color.l,
+                stop.color.a,
+                stop.percentage,
+            ] {
+                hasher.write_u32(f(v));
+            }
+        }
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>

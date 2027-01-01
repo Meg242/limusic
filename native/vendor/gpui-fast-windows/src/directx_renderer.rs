@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT, S_OK},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -59,6 +59,7 @@ pub(crate) struct DirectXRenderer {
     pub(crate) fast_frame: crate::fast::frame::FrameState,
     pub(crate) fast_composition: crate::fast::composition::DirectXComposition,
     pub(crate) fast_recovery: crate::fast::device_recovery::RecoveryState,
+    pub(crate) fast_damage: crate::fast::damage::DamageTracker,
 }
 
 /// Direct3D objects
@@ -68,6 +69,9 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) context1: Option<ID3D11DeviceContext1>,
+    pub(crate) normal_rasterizer_state: ID3D11RasterizerState,
+    pub(crate) scissor_rasterizer_state: ID3D11RasterizerState,
     dxgi_device: Option<IDXGIDevice>,
     pub(crate) annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -143,12 +147,18 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
+        let context1 = device_context.cast().ok();
+        let normal_rasterizer_state = create_rasterizer_state(device, false)?;
+        let scissor_rasterizer_state = create_rasterizer_state(device, true)?;
 
         Ok(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            context1,
+            normal_rasterizer_state,
+            scissor_rasterizer_state,
             dxgi_device,
             annotation,
         })
@@ -212,6 +222,7 @@ impl DirectXRenderer {
             fast_frame: crate::fast::frame::FrameState::default(),
             fast_composition: crate::fast::composition::DirectXComposition::default(),
             fast_recovery: crate::fast::device_recovery::RecoveryState::default(),
+            fast_damage: crate::fast::damage::DamageTracker::new(),
         })
     }
 
@@ -221,11 +232,8 @@ impl DirectXRenderer {
 
     fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
-            .as_ref()
-            .expect("devices missing")
-            .device_context;
+        let devices = self.devices.as_ref().expect("devices missing");
+        let device_context = &devices.device_context;
         crate::fast::globals::write_globals(
             &self.fast_frame,
             device_context,
@@ -240,6 +248,7 @@ impl DirectXRenderer {
             }],
         )?;
         unsafe {
+            device_context.RSSetState(&devices.normal_rasterizer_state);
             device_context.ClearRenderTargetView(
                 resources
                     .render_target_view
@@ -260,8 +269,55 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    fn pre_draw_partial(&self, clear_color: &[f32; 4], rects: &[RECT]) -> Result<()> {
+        let resources = self.resources.as_ref().expect("resources missing");
+        let devices = self.devices.as_ref().expect("devices missing");
+        let device_context = &devices.device_context;
+        let context1 = devices
+            .context1
+            .as_ref()
+            .context("ID3D11DeviceContext1 unavailable for ClearView")?;
+        crate::fast::globals::write_globals(
+            &self.fast_frame,
+            device_context,
+            self.globals.global_params_buffer.as_ref().unwrap(),
+            &[GlobalParams {
+                gamma_ratios: self.font_info.gamma_ratios,
+                viewport_size: [resources.viewport.Width, resources.viewport.Height],
+                grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
+                is_bgr: self.font_info.is_bgr as u32,
+                _pad: [0; 3],
+            }],
+        )?;
+        let rtv = resources
+            .render_target_view
+            .as_ref()
+            .context("missing render target view")?;
+        unsafe {
+            context1.ClearView(rtv, clear_color, Some(rects));
+            device_context.RSSetState(&devices.scissor_rasterizer_state);
+            device_context
+                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            device_context
+                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            device_context
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn present(&mut self) -> Result<()> {
+        let _ = self.present_checked()?;
+        Ok(())
+    }
+
+    #[inline]
+    fn present_checked(&mut self) -> Result<bool> {
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -271,7 +327,31 @@ impl DirectXRenderer {
         };
         #[cfg(test)]
         crate::fast::native_tests::present(self.hwnd, self.direct_composition.is_some(), result.0);
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        Ok(result == S_OK)
+    }
+
+    #[inline]
+    fn present_dirty(&mut self, rects: &[RECT]) -> Result<bool> {
+        let params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: rects.len() as u32,
+            pDirtyRects: rects.as_ptr() as *mut RECT,
+            pScrollRect: std::ptr::null_mut(),
+            pScrollOffset: std::ptr::null_mut(),
+        };
+        let result = unsafe {
+            self.resources
+                .as_ref()
+                .expect("resources missing")
+                .swap_chain
+                .Present1(0, DXGI_PRESENT(0), &params)
+        };
+        #[cfg(test)]
+        crate::fast::native_tests::present(self.hwnd, self.direct_composition.is_some(), result.0);
+        result
+            .ok()
+            .context("Presenting swap chain with dirty rects failed")?;
+        Ok(result == S_OK)
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -348,6 +428,7 @@ impl DirectXRenderer {
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         crate::fast::composition::recreate(self)?;
+        self.fast_damage.invalidate();
         self.skip_draws = true;
         Ok(())
     }
@@ -395,6 +476,33 @@ impl DirectXRenderer {
                 .device_context
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
         }
+        self.fast_damage.invalidate();
+        Ok(())
+    }
+
+    fn render_partial(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+        rects: &[RECT],
+    ) -> Result<()> {
+        crate::fast::rounded_clip::begin_frame(&mut self.fast_frame.rounded_masks);
+        self.pre_draw_partial(
+            &match background_appearance {
+                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+                _ => [0.0f32; 4],
+            },
+            rects,
+        )?;
+        let result = crate::fast::frame::draw_batches(self, scene, Some(rects));
+        if let Some(devices) = self.devices.as_ref() {
+            unsafe {
+                devices
+                    .device_context
+                    .RSSetState(&devices.normal_rasterizer_state);
+            }
+        }
+        result?;
         Ok(())
     }
 
@@ -409,8 +517,74 @@ impl DirectXRenderer {
             return Ok(());
         }
         self.set_background_appearance(background_appearance)?;
-        self.render(scene, background_appearance)?;
-        self.present()
+        let capturing = self
+            .devices
+            .as_ref()
+            .and_then(|d| d.annotation.as_ref())
+            .is_some_and(|a| unsafe { a.GetStatus().as_bool() });
+        if capturing {
+            self.fast_damage.invalidate();
+            self.render(scene, background_appearance)?;
+            self.present()?;
+            return Ok(());
+        }
+
+        let plan = self.fast_damage.plan(
+            scene,
+            self.width,
+            self.height,
+            background_appearance,
+            self.atlas.eviction_epoch(),
+        );
+        let has_context1 = self
+            .devices
+            .as_ref()
+            .is_some_and(|d| d.context1.is_some());
+
+        match plan {
+            crate::fast::damage::DamagePlan::Unchanged => Ok(()),
+            crate::fast::damage::DamagePlan::Partial(rects) if has_context1 => {
+                if let Err(err) = self.render_partial(scene, background_appearance, &rects) {
+                    self.fast_damage.invalidate();
+                    return Err(err);
+                }
+                match self.present_dirty(&rects) {
+                    Ok(true) => {
+                        self.fast_damage.commit();
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        self.fast_damage.invalidate();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.fast_damage.invalidate();
+                        Err(err)
+                    }
+                }
+            }
+            crate::fast::damage::DamagePlan::Partial(_)
+            | crate::fast::damage::DamagePlan::Full => {
+                if let Err(err) = self.render(scene, background_appearance) {
+                    self.fast_damage.invalidate();
+                    return Err(err);
+                }
+                match self.present_checked() {
+                    Ok(true) => {
+                        self.fast_damage.commit();
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        self.fast_damage.invalidate();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.fast_damage.invalidate();
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     /// Clear the render target for `background_appearance` and encode every
@@ -566,6 +740,7 @@ impl DirectXRenderer {
         }
         self.width = width;
         self.height = height;
+        self.fast_damage.invalidate();
         crate::fast::layers::release_tiles(self);
 
         // Clear the render target before resizing
@@ -978,7 +1153,11 @@ impl DirectXResources {
             path_intermediate_msaa_view,
             viewport,
         ) = create_resources(devices, &swap_chain, width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        unsafe {
+            devices
+                .device_context
+                .RSSetState(&devices.normal_rasterizer_state);
+        }
 
         Ok(Self {
             swap_chain,
@@ -1565,7 +1744,10 @@ pub(crate) fn create_path_intermediate_msaa_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(
+    device: &ID3D11Device,
+    scissor_enable: bool,
+) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1574,7 +1756,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor_enable.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
@@ -1583,8 +1765,7 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         device.CreateRasterizerState(&desc, Some(&mut state))?;
         state.unwrap()
     };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    Ok(rasterizer_state)
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -1789,7 +1970,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const BUFFER_COUNT: usize = 3;
+pub(crate) const BUFFER_COUNT: usize = 2;
 
 pub(crate) mod shader_resources {
     use anyhow::Result;

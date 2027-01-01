@@ -1,4 +1,6 @@
 // Modified by Longbridge for gpui-fast.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
@@ -14,7 +16,10 @@ use gpui::{
     AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas {
+    state: Mutex<AtlasState<DirectXAtlasTextures>>,
+    eviction_epoch: AtomicU64,
+}
 
 struct DirectXAtlasTextures {
     device: ID3D11Device,
@@ -35,13 +40,20 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        DirectXAtlas(Mutex::new(AtlasState::new(DirectXAtlasTextures {
-            device: device.clone(),
-            device_context: device_context.clone(),
-            monochrome_textures: Default::default(),
-            polychrome_textures: Default::default(),
-            subpixel_textures: Default::default(),
-        })))
+        DirectXAtlas {
+            state: Mutex::new(AtlasState::new(DirectXAtlasTextures {
+                device: device.clone(),
+                device_context: device_context.clone(),
+                monochrome_textures: Default::default(),
+                polychrome_textures: Default::default(),
+                subpixel_textures: Default::default(),
+            })),
+            eviction_epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn eviction_epoch(&self) -> u64 {
+        self.eviction_epoch.load(Ordering::Acquire)
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -57,7 +69,7 @@ impl DirectXAtlas {
         if let Some(view) = crate::fast::dynamic_textures::view(id) {
             return Some(view);
         }
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
     }
@@ -68,7 +80,7 @@ impl DirectXAtlas {
         device_context: &ID3D11DeviceContext,
     ) {
         crate::fast::dynamic_textures::handle_device_lost(device, device_context);
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         lock.clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
@@ -76,6 +88,7 @@ impl DirectXAtlas {
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
         });
+        self.eviction_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -87,11 +100,12 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
+        self.eviction_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
